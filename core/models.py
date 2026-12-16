@@ -137,6 +137,12 @@ class ProviderProfile(models.Model):
     digilocker_reference = models.CharField(
         max_length=120, blank=True, help_text="DigiLocker transaction reference, if any")
 
+    # Phone ownership verification (OTP). A worker must prove the number is
+    # theirs before approval, so nobody registers with someone else's number.
+    phone_verified = models.BooleanField(
+        default=False, help_text="True only after OTP (or admin call) verification")
+    phone_verified_at = models.DateTimeField(null=True, blank=True)
+
     is_available = models.BooleanField(default=True, help_text="Master on/off switch for new bookings")
     is_approved = models.BooleanField(default=False, help_text="Admin approval — unapproved profiles are hidden")
     is_featured = models.BooleanField(default=False, help_text="Pinned to the top of listings")

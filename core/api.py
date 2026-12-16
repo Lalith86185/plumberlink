@@ -273,6 +273,10 @@ def provider_register(request):
             status=400)
     if User.objects.filter(username=username).exists():
         return JsonResponse({"error": "username already taken"}, status=400)
+    if ProviderProfile.objects.filter(phone=phone).exists():
+        return JsonResponse(
+            {"error": "this mobile number is already registered. "
+                      "Use your own number, or login if this is you."}, status=400)
 
     user = User.objects.create_user(username=username, password=password)
     profile = ProviderProfile.objects.create(
