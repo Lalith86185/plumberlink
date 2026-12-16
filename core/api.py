@@ -24,7 +24,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import (AICallNote, Booking, Locality, ProviderProfile, Service,
+from .models import (AICallNote, Booking, CustomerProfile, Locality, ProviderProfile, Service,
                      ServiceCategory)
 
 MAX_PAGE_SIZE = 50
@@ -598,3 +598,93 @@ def admin_stats(request):
         "categories_active": ServiceCategory.objects.filter(active=True).count(),
         "localities_active": Locality.objects.filter(active=True).count(),
     })
+
+
+def _require_customer(request):
+    user = request.user if request.user.is_authenticated else _user_from_token(request)
+    if user is None or not user.is_authenticated:
+        return None, JsonResponse({"error": "login required"}, status=401)
+    profile = getattr(user, "customer_profile", None)
+    if profile is None:
+        return None, JsonResponse({"error": "customer account required"}, status=403)
+    return profile, None
+
+
+def _customer_json(profile):
+    return {"name": profile.user.get_full_name() or profile.user.first_name, "phone": profile.phone}
+
+
+@csrf_exempt
+@require_POST
+def customer_register(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    name = str(data.get("name", "")).strip()
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    password = str(data.get("password", ""))
+    if not name:
+        return JsonResponse({"error": "enter your name"}, status=400)
+    if len(phone) != 10:
+        return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
+    if len(password) < 6:
+        return JsonResponse({"error": "password must be 6+ characters"}, status=400)
+    if CustomerProfile.objects.filter(phone=phone).exists():
+        return JsonResponse({"error": "this mobile number is already registered. Please login."}, status=400)
+    from django.contrib.auth.models import User
+    user = User.objects.create_user(username="cust_" + phone, password=password, first_name=name)
+    profile = CustomerProfile.objects.create(user=user, phone=phone)
+    # Link past bookings made with this phone number.
+    Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
+    return JsonResponse({"customer": _customer_json(profile), "token": _make_token(user)}, status=201)
+
+
+@csrf_exempt
+@require_POST
+def customer_login(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    user = authenticate(request, username="cust_" + phone,
+                        password=str(data.get("password", "")))
+    if user is None or getattr(user, "customer_profile", None) is None:
+        return JsonResponse({"error": "wrong mobile number or password"}, status=401)
+    login(request, user)
+    return JsonResponse({"customer": _customer_json(user.customer_profile),
+                         "token": _make_token(user)})
+
+
+@csrf_exempt
+@require_POST
+def customer_logout(request):
+    logout(request)
+    return JsonResponse({"status": "logged out"})
+
+
+@require_GET
+def customer_me(request):
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    return JsonResponse({"customer": _customer_json(profile)})
+
+
+@require_GET
+def customer_bookings(request):
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    qs = (Booking.objects.select_related("provider", "service", "locality")
+          .filter(customer_phone__endswith=profile.phone)
+          .order_by("-created_at")[:100])
+    ongoing, previous = [], []
+    for b in qs:
+        item = _booking_json(b)
+        if b.status in ("completed", "cancelled", "rejected"):
+            previous.append(item)
+        else:
+            ongoing.append(item)
+    return JsonResponse({"ongoing": ongoing, "previous": previous})
