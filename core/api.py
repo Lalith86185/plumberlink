@@ -1051,3 +1051,30 @@ def provider_confirm_payment(request, ref):
         defaults={"provider": booking.provider, "amount": booking.worker_earning or 0,
                   "note": f"Online earning for job {booking.ref_code}"})
     return JsonResponse(_booking_json(booking))
+
+
+@csrf_exempt
+@require_POST
+def customer_rate_booking(request, ref):
+    """Rate worker after completion, like Urban Company / Porter."""
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    from .models import Review
+    try:
+        data = json.loads(request.body or "{}")
+        rating = int(data.get("rating", 0))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return JsonResponse({"error": "rating 1-5 required"}, status=400)
+    if not 1 <= rating <= 5:
+        return JsonResponse({"error": "rating 1-5 required"}, status=400)
+    booking = Booking.objects.select_related("provider").filter(ref_code=ref).first()
+    if booking is None or not booking.customer_phone.endswith(profile.phone):
+        return JsonResponse({"error": "booking not found"}, status=404)
+    if booking.status != "completed":
+        return JsonResponse({"error": "rate after job completed"}, status=400)
+    Review.objects.update_or_create(
+        booking=booking,
+        defaults={"provider": booking.provider, "customer_name": booking.customer_name,
+                  "rating": rating, "comment": str(data.get("comment", ""))[:500]})
+    return JsonResponse({"status": "rated", "rating": rating})
