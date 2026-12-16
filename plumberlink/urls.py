@@ -5,7 +5,7 @@ from django.conf import settings
 from django.shortcuts import redirect
 from django.urls import reverse
 
-from core import views as v
+from core import api, app_views, views as v
 
 
 def legacy_plumbers(request):
@@ -62,6 +62,26 @@ urlpatterns = [
     path("admin-panel/qr/new/", v.admin_qr_create, name="admin_qr_create"),
     path("admin-panel/qr/<slug:slug>/", v.admin_qr_detail, name="admin_qr_detail"),
     path("admin-panel/settings/", v.admin_settings, name="admin_settings"),
+    # The two apps (PWA shells over API v1); admin website is /admin-panel/
+    path("app/", app_views.customer_app, name="customer_app"),
+    path("app/sw.js", app_views.customer_sw, name="customer_sw"),
+    path("pro-app/", app_views.pro_app, name="pro_app"),
+    path("pro-app/sw.js", app_views.pro_sw, name="pro_sw"),
+    # API v1 — one backend for customer app, pro app and admin website
+    path("api/v1/health/", api.health, name="api_health"),
+    path("api/v1/categories/", api.categories, name="api_categories"),
+    path("api/v1/localities/", api.localities, name="api_localities"),
+    path("api/v1/providers/", api.providers, name="api_providers"),
+    path("api/v1/providers/<int:pk>/", api.provider_detail, name="api_provider_detail"),
+    path("api/v1/bookings/", api.booking_create, name="api_booking_create"),
+    path("api/v1/bookings/<str:ref>/", api.booking_track, name="api_booking_track"),
+    path("api/v1/provider/login/", api.provider_login, name="api_provider_login"),
+    path("api/v1/provider/logout/", api.provider_logout, name="api_provider_logout"),
+    path("api/v1/provider/me/", api.provider_me, name="api_provider_me"),
+    path("api/v1/provider/bookings/", api.provider_bookings, name="api_provider_bookings"),
+    path("api/v1/provider/bookings/<str:ref>/status/",
+         api.provider_booking_status, name="api_provider_booking_status"),
+    path("api/v1/admin/stats/", api.admin_stats, name="api_admin_stats"),
     # Pilot media serving (images only; use object storage/CDN at real scale)
     re_path(r"^media/(?P<path>.*\.(png|jpg|jpeg|webp|gif))$", v.media_serve, name="media_serve"),
 ]

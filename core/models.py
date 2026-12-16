@@ -139,6 +139,11 @@ class ProviderProfile(models.Model):
         ordering = ["-is_featured", "-rating_avg", "display_name"]
         verbose_name = "professional"
         verbose_name_plural = "professionals"
+        indexes = [
+            # Customer search hot path: only approved + available, best first.
+            models.Index(fields=["is_approved", "is_available", "-rating_avg"],
+                         name="provider_search_idx"),
+        ]
 
     def __str__(self):
         return self.display_name
@@ -235,6 +240,15 @@ class Booking(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            # Pro app inbox + admin filters: bookings by provider/status, newest first.
+            models.Index(fields=["provider", "status", "-created_at"],
+                         name="booking_provider_status_idx"),
+            models.Index(fields=["status", "-created_at"],
+                         name="booking_status_idx"),
+            models.Index(fields=["customer_phone", "-created_at"],
+                         name="booking_phone_idx"),
+        ]
 
     def __str__(self):
         return f"{self.ref_code} — {self.customer_name} → {self.provider}"

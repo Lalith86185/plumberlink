@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b6e4f">
+<meta name="nammawork-build" content="2026-12-16-apps-v2">
+<title>NammaWork — Book trusted local professionals</title>
+{% load static %}
+<link rel="manifest" href="{% static 'core/manifest-customer.webmanifest' %}">
+<link rel="stylesheet" href="{% static 'core/app.css' %}">
+</head>
+<body>
+<div class="phone">
+  <header class="appbar">
+    <div class="brandrow">
+      <div class="loc">📍 Bengaluru</div>
+      <div class="logo">🔧</div>
+    </div>
+    <h1>Namaste 👋<br>What needs fixing today?</h1>
+    <p>Trusted local professionals, right when you need them.</p>
+  </header>
+  <main>
+    <div id="msg" class="msg"></div>
+
+    <!-- HOME -->
+    <section id="view-home" class="view active">
+      <h2>What service do you need?</h2>
+      <div id="categories" class="grid"><p class="muted">Loading services…</p></div>
+      <label for="locality">Your locality (Bengaluru)</label>
+      <select id="locality"><option value="">All localities</option></select>
+      <label for="search">Search</label>
+      <div class="searchwrap">
+        <input id="search" type="search" placeholder="Fan repair, wiring, carpenter…">
+      </div>
+      <button class="btn" id="find-btn">Find Professionals →</button>
+      <h2>How it works</h2>
+      <div class="card"><div class="steps">
+        <div><span>🧰</span>Choose service</div>
+        <div><span>📅</span>Book in 1 tap</div>
+        <div><span>⭐</span>Rate the work</div>
+      </div></div>
+    </section>
+
+    <!-- PROVIDERS -->
+    <section id="view-providers" class="view">
+      <h2 id="providers-title">Professionals</h2>
+      <div id="providers"></div>
+    </section>
+
+    <!-- PROVIDER DETAIL + BOOKING -->
+    <section id="view-book" class="view">
+      <div id="provider-detail"></div>
+      <h2>Book this professional</h2>
+      <label>Your name</label><input id="bk-name" autocomplete="name">
+      <label>Mobile number</label><input id="bk-phone" inputmode="tel" autocomplete="tel" placeholder="10-digit mobile">
+      <label>Service</label><select id="bk-service"></select>
+      <label>Preferred time</label>
+      <select id="bk-time"><option>As soon as possible</option><option>Morning</option>
+      <option>Afternoon</option><option>Evening</option></select>
+      <label>Area / landmark</label><input id="bk-area" placeholder="e.g. near Yelahanka New Town bus stop">
+      <label>Describe the work</label><textarea id="bk-notes" rows="3"></textarea>
+      <button class="btn" id="book-btn">Request Booking</button>
+      <button class="btn secondary" data-go="providers">Back to professionals</button>
+    </section>
+
+    <!-- TRACK -->
+    <section id="view-track" class="view">
+      <h2>Track your booking</h2>
+      <label>Booking ID</label><input id="track-ref" placeholder="NMW-XXXXXX">
+      <label>Mobile number used for booking</label><input id="track-phone" inputmode="tel">
+      <button class="btn" id="track-btn">Track</button>
+      <div id="track-result"></div>
+    </section>
+  </main>
+
+  <nav class="bottom">
+    <button data-go="home" class="active"><span class="icon">🏠</span>Home</button>
+    <button data-go="providers"><span class="icon">🔍</span>Professionals</button>
+    <button data-go="track"><span class="icon">📦</span>My Booking</button>
+  </nav>
+</div>
+<script src="{% static 'core/customer.js' %}"></script>
+</body>
+</html>

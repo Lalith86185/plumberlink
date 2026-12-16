@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#123c69">
+<meta name="nammawork-build" content="2026-12-16-apps-v2">
+<title>NammaWork Pro — Jobs for professionals</title>
+{% load static %}
+<link rel="manifest" href="{% static 'core/manifest-pro.webmanifest' %}">
+<link rel="stylesheet" href="{% static 'core/app.css' %}">
+</head>
+<body>
+<div class="phone">
+  <header class="appbar pro">
+    <div class="brandrow">
+      <div class="loc">🛠️ NammaWork Pro</div>
+      <div class="logo">🧰</div>
+    </div>
+    <h1>Your jobs,<br>your earnings.</h1>
+    <p id="pro-subtitle">For electricians, carpenters, plumbers & all trades</p>
+  </header>
+  <main>
+    <div id="msg" class="msg"></div>
+
+    <!-- LOGIN -->
+    <section id="view-login" class="view active">
+     <div class="sheet">
+      <h2>Professional login</h2>
+      <label>Username</label><input id="login-username" autocomplete="username">
+      <label>Password</label><input id="login-password" type="password" autocomplete="current-password">
+      <button class="btn pro" id="login-btn">Login</button>
+      <a class="btn secondary" href="/provider/register/">New professional? Register free</a>
+      <p class="muted">After registration, admin approves your profile. Then customers can book you.</p>
+     </div>
+    </section>
+
+    <!-- JOBS -->
+    <section id="view-jobs" class="view">
+      <div class="stats">
+        <div class="stat"><b id="stat-new">0</b><span>New jobs</span></div>
+        <div class="stat"><b id="stat-active">0</b><span>Active</span></div>
+        <div class="stat"><b id="stat-done">0</b><span>Completed</span></div>
+      </div>
+      <h2>My jobs</h2>
+      <div class="chips" id="filters">
+        <button class="chip selected" data-status="">All</button>
+        <button class="chip" data-status="requested">New</button>
+        <button class="chip" data-status="accepted">Accepted</button>
+        <button class="chip" data-status="on_the_way">On the way</button>
+        <button class="chip" data-status="in_progress">Started</button>
+        <button class="chip" data-status="completed">Completed</button>
+      </div>
+      <div id="jobs"></div>
+      <button class="btn secondary" id="refresh-btn">↻ Refresh jobs</button>
+    </section>
+
+    <!-- PROFILE -->
+    <section id="view-profile" class="view">
+      <h2>My profile</h2>
+      <div id="profile-card"></div>
+      <a class="btn secondary" href="/provider/profile/">Edit profile, services & prices</a>
+      <a class="btn secondary" href="/provider/earnings/">My earnings</a>
+      <button class="btn pro" id="logout-btn">Logout</button>
+    </section>
+  </main>
+
+  <nav class="bottom pro" id="bottom-nav" style="display:none">
+    <button data-go="jobs" class="active"><span class="icon">🧰</span>Jobs</button>
+    <button data-go="profile"><span class="icon">👤</span>Profile</button>
+  </nav>
+</div>
+<script src="{% static 'core/pro.js' %}"></script>
+</body>
+</html>
