@@ -134,6 +134,9 @@ class ProviderProfile(models.Model):
         max_length=20, blank=True,
         choices=[("digilocker", "DigiLocker"), ("manual", "Admin manual check")])
     aadhaar_verified_at = models.DateTimeField(null=True, blank=True)
+    aadhaar_photo = models.ImageField(
+        upload_to="aadhaar/", blank=True, null=True,
+        help_text="Aadhaar card photo for admin verification ONLY - never shown publicly")
     digilocker_reference = models.CharField(
         max_length=120, blank=True, help_text="DigiLocker transaction reference, if any")
 

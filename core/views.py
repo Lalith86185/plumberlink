@@ -483,9 +483,23 @@ def admin_providers(request):
     if request.method == "POST":
         profile = get_object_or_404(ProviderProfile, pk=request.POST.get("provider_id"))
         action = request.POST.get("action")
-        if action == "approve":
-            profile.is_approved = True
-            messages.success(request, f"{profile.display_name} approved and listed.")
+        if action == "verify_phone":
+            from django.utils import timezone
+            profile.phone_verified = True
+            profile.phone_verified_at = timezone.now()
+            messages.success(request, f"{profile.display_name}: phone verified by admin call.")
+        elif action == "verify_aadhaar":
+            from django.utils import timezone
+            profile.aadhaar_verified = True
+            profile.aadhaar_verification_method = "manual"
+            profile.aadhaar_verified_at = timezone.now()
+            messages.success(request, f"{profile.display_name}: Aadhaar photo checked and verified.")
+        elif action == "approve":
+            if not (profile.phone_verified and profile.aadhaar_verified):
+                messages.error(request, "Cannot approve yet: phone and Aadhaar must be verified first.")
+            else:
+                profile.is_approved = True
+                messages.success(request, f"{profile.display_name} approved and listed.")
         elif action == "reject":
             profile.is_approved = False
             messages.info(request, f"{profile.display_name} rejected / hidden.")

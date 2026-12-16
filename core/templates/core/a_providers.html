@@ -14,14 +14,17 @@
     {% if p.is_featured %}<span class="badge badge-featured">★ Featured</span>{% endif %}
     {% if p.is_listed %}<span class="badge">Listed</span>{% else %}<span class="badge" style="background:#fee2e2;color:#991b1b">Hidden</span>{% endif %}
     <span class="muted small">· {{ p.user.username }} · since {{ p.created_at|date:"d M Y" }}</span></p>
-  <p class="small">📞 {{ p.phone }} · {{ p.experience_years }} yrs · {{ p.areas.all|join:", " }}<br>
+  <p class="small">📞 {{ p.phone }} {% if p.phone_verified %}<strong>✅ phone verified</strong>{% else %}<strong style="color:#991b1b">phone NOT verified — call them</strong>{% endif %} · {{ p.experience_years }} yrs · {{ p.areas.all|join:", " }}<br>
      🪪 Aadhaar {% if p.aadhaar_last4 %}••{{ p.aadhaar_last4 }}{% else %}not given{% endif %} —
      {% if p.aadhaar_verified %}<strong>Verified ({{ p.aadhaar_verification_method }})</strong>
      {% else %}<strong style="color:#991b1b">NOT verified — verify via DigiLocker/manual before approving</strong>{% endif %}<br>
+     {% if p.aadhaar_photo %}<a href="{{ p.aadhaar_photo.url }}" target="_blank">🪪 View Aadhaar card photo</a><br>{% else %}No Aadhaar photo uploaded<br>{% endif %}
      <span class="muted">{{ p.bio|truncatewords:20 }}</span></p>
   <form method="post" class="inline-form">
     {% csrf_token %}<input type="hidden" name="provider_id" value="{{ p.id }}">
     <div class="actions-row no-print">
+      {% if not p.phone_verified %}<button class="btn btn-sm" name="action" value="verify_phone">📞 Called — phone verified</button>{% endif %}
+      {% if not p.aadhaar_verified %}<button class="btn btn-sm" name="action" value="verify_aadhaar">🪪 Aadhaar photo checked</button>{% endif %}
       {% if not p.is_approved %}<button class="btn btn-ok btn-sm" name="action" value="approve">✅ Approve</button>{% endif %}
       {% if p.is_approved %}<button class="btn btn-ghost btn-sm" name="action" value="reject">🚫 Reject/hide</button>{% endif %}
       {% if not p.is_featured %}<button class="btn btn-sm" name="action" value="feature">⭐ Feature</button>

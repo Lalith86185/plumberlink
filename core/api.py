@@ -239,10 +239,13 @@ def provider_register(request):
 
     from .models import Locality as _Locality
 
-    try:
-        data = json.loads(request.body or "{}")
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "invalid JSON"}, status=400)
+    if request.content_type and "multipart" in request.content_type:
+        data = request.POST
+    else:
+        try:
+            data = json.loads(request.body or "{}")
+        except json.JSONDecodeError:
+            return JsonResponse({"error": "invalid JSON"}, status=400)
 
     name = str(data.get("display_name", "")).strip()
     username = str(data.get("username", "")).strip()
@@ -253,6 +256,10 @@ def provider_register(request):
     aadhaar_last4 = re.sub(r"\D", "", str(data.get("aadhaar_last4", "")))
     work = data.get("work") or []          # category slugs: electrician, carpenter...
     areas = data.get("areas") or []        # locality slugs
+    if isinstance(work, str):
+        work = [w for w in work.split(",") if w]
+    if isinstance(areas, str):
+        areas = [a for a in areas.split(",") if a]
 
     if not name or not username or len(password) < 8:
         return JsonResponse(
@@ -262,7 +269,7 @@ def provider_register(request):
     if not re.fullmatch(r"\d{4}", aadhaar_last4):
         return JsonResponse(
             {"error": "enter only the last 4 digits of your Aadhaar card"}, status=400)
-    if not data.get("digilocker_consent"):
+    if str(data.get("digilocker_consent")).lower() not in ("true", "1", "on", "yes"):
         return JsonResponse(
             {"error": "please agree to Aadhaar verification through DigiLocker"},
             status=400)
@@ -283,7 +290,8 @@ def provider_register(request):
         user=user, display_name=name, phone=phone,
         business_name=str(data.get("business_name", ""))[:120],
         experience_years=max(0, min(60, int(data.get("experience_years") or 0))),
-        aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False)
+        aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False,
+        aadhaar_photo=request.FILES.get("aadhaar_photo"))
     # Offer every active service under the chosen work categories to start;
     # the professional can trim/prices later in profile settings.
     for svc in Service.objects.filter(category__in=categories, active=True):
