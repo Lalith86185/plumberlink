@@ -6,6 +6,7 @@ frontend origins are allowed, with credentials for pro login sessions.
 """
 ALLOWED_ORIGINS = {
     "https://nammawork.liveblog365.com",
+    "https://nammaworkpro.liveblog365.com",
     "https://plumberlink.onrender.com",
 }
 
