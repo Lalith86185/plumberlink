@@ -445,6 +445,23 @@ def provider_me(request):
 
 @csrf_exempt
 @require_POST
+def provider_availability(request):
+    """Worker online/offline slide toggle. Offline = hidden from customers."""
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    profile.is_available = bool(data.get("online"))
+    profile.save(update_fields=["is_available"])
+    return JsonResponse({"online": profile.is_available,
+                         "status": "online" if profile.is_available else "offline"})
+
+
+@csrf_exempt
+@require_POST
 def provider_location(request):
     """Worker app sends live location while open (nearest-worker matching)."""
     from django.utils import timezone
