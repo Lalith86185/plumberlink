@@ -77,6 +77,9 @@ def _provider_json(p):
         "rating_count": p.rating_count,
         "aadhaar_verified": p.aadhaar_verified,
         "is_demo": p.is_demo,
+        "live_lat": round(p.latitude, 2) if p.latitude is not None else None,
+        "live_lng": round(p.longitude, 2) if p.longitude is not None else None,
+        "location_live": bool(p.location_updated_at),
         "categories": [c.slug for c in p.categories],
         "areas": [a.slug for a in p.areas.all()],
         "services": [
@@ -393,6 +396,27 @@ def provider_me(request):
                          "is_available": profile.is_available,
                          "aadhaar_last4": profile.aadhaar_last4,
                          "aadhaar_verified": profile.aadhaar_verified})
+
+
+@csrf_exempt
+@require_POST
+def provider_location(request):
+    """Worker app sends live location while open (nearest-worker matching)."""
+    from django.utils import timezone
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    try:
+        data = json.loads(request.body or "{}")
+        lat, lng = float(data["latitude"]), float(data["longitude"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return JsonResponse({"error": "latitude and longitude required"}, status=400)
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return JsonResponse({"error": "invalid location"}, status=400)
+    profile.latitude, profile.longitude = lat, lng
+    profile.location_updated_at = timezone.now()
+    profile.save(update_fields=["latitude", "longitude", "location_updated_at"])
+    return JsonResponse({"status": "location on", "updated_at": profile.location_updated_at})
 
 
 @require_GET

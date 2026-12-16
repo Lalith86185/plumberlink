@@ -80,6 +80,7 @@ urlpatterns = [
     path("api/v1/provider/login/", api.provider_login, name="api_provider_login"),
     path("api/v1/provider/logout/", api.provider_logout, name="api_provider_logout"),
     path("api/v1/provider/me/", api.provider_me, name="api_provider_me"),
+    path("api/v1/provider/location/", api.provider_location, name="api_provider_location"),
     path("api/v1/provider/bookings/", api.provider_bookings, name="api_provider_bookings"),
     path("api/v1/provider/bookings/<str:ref>/status/",
          api.provider_booking_status, name="api_provider_booking_status"),

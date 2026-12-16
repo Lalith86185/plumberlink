@@ -146,6 +146,12 @@ class ProviderProfile(models.Model):
         default=False, help_text="True only after OTP (or admin call) verification")
     phone_verified_at = models.DateTimeField(null=True, blank=True)
 
+    # Live location while worker is on the app/website, for nearest-worker
+    # matching. Customers only ever see distance, never exact coordinates.
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
+    location_updated_at = models.DateTimeField(null=True, blank=True)
+
     is_available = models.BooleanField(default=True, help_text="Master on/off switch for new bookings")
     is_approved = models.BooleanField(default=False, help_text="Admin approval — unapproved profiles are hidden")
     is_featured = models.BooleanField(default=False, help_text="Pinned to the top of listings")
