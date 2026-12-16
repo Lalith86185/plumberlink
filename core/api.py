@@ -115,7 +115,7 @@ def _booking_json(b):
         "provider_name": b.provider.display_name,
         "service": b.service.name if b.service else None,
         "locality": b.locality.name if b.locality else None,
-        "preferred_date": b.preferred_date.isoformat() if b.preferred_date else None,
+        "preferred_date": (b.preferred_date.isoformat() if hasattr(b.preferred_date, "isoformat") else b.preferred_date) if b.preferred_date else None,
         "preferred_time": b.preferred_time,
         "customer_name": b.customer_name,
         "area_detail": b.area_detail,
