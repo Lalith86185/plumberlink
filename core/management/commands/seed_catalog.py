@@ -71,6 +71,27 @@ CATALOG = {
 }
 
 
+# Service charge only (labour). New installation items/materials by customer.
+PRICES = {
+    "Tap repair": 129, "Pipe leakage": 199, "Bathroom plumbing": 479,
+    "Drain blockage": 199, "Water tank work": 499, "Emergency plumbing": 249,
+    "Switch/socket repair": 79, "Fan installation": 99, "Light installation": 149,
+    "Wiring": 269, "Power issues": 149,
+    "Furniture repair": 199, "Door repair": 99, "Cabinet work": 499,
+    "Bed repair": 299, "Custom carpentry": 849,
+    "AC service": 680, "AC repair": 399, "Installation": 1360,
+    "Gas charging": 2800, "AC cleaning": 680,
+    "Home cleaning": 499, "Bathroom cleaning": 399, "Kitchen cleaning": 599,
+    "Deep cleaning": 2499,
+    "Washing machine": 199, "Refrigerator": 199, "Microwave": 199,
+    "Water purifier": 299,
+    "CCTV installation": 499, "CCTV repair": 299, "Camera replacement": 299,
+    "DVR/NVR setup": 399,
+    "Interior painting": 999, "Exterior painting": 1499,
+    "Wall painting": 499, "Touch-up work": 299,
+}
+
+
 class Command(BaseCommand):
     help = "Seed localities + service catalog (idempotent)"
 
@@ -90,6 +111,7 @@ class Command(BaseCommand):
                 Service.objects.update_or_create(
                     category=cat, name=sname,
                     defaults={"short_description": sdesc, "active": True,
+                              "base_price": PRICES.get(sname),
                               "sort_order": i + 1},
                 )
         self.stdout.write(self.style.SUCCESS(

@@ -81,6 +81,9 @@ class Service(models.Model):
     name = models.CharField(max_length=120)
     slug = models.SlugField(max_length=120, blank=True)
     short_description = models.CharField(max_length=255, blank=True)
+    # Service (labour) charge only, Urban Company Bangalore starting price.
+    # New installation items/materials are provided by the customer.
+    base_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
     active = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
 
@@ -134,6 +137,17 @@ class ProviderProfile(models.Model):
         max_length=20, blank=True,
         choices=[("digilocker", "DigiLocker"), ("manual", "Admin manual check")])
     aadhaar_verified_at = models.DateTimeField(null=True, blank=True)
+    # Urban Company-style joining details
+    profile_photo = models.ImageField(upload_to="workers/", blank=True, null=True)
+    work_photo_1 = models.ImageField(upload_to="work/", blank=True, null=True,
+        help_text="Past work photo e.g. switch board, CCTV, plumbing work")
+    work_photo_2 = models.ImageField(upload_to="work/", blank=True, null=True)
+    work_photo_3 = models.ImageField(upload_to="work/", blank=True, null=True)
+    pan_last4 = models.CharField(max_length=4, blank=True)
+    upi_id = models.CharField(max_length=80, blank=True, help_text="For payouts")
+    bank_account_last4 = models.CharField(max_length=4, blank=True)
+    address = models.CharField(max_length=255, blank=True)
+    date_of_birth = models.DateField(null=True, blank=True)
     aadhaar_photo = models.ImageField(
         upload_to="aadhaar/", blank=True, null=True,
         help_text="Aadhaar card photo for admin verification ONLY - never shown publicly")

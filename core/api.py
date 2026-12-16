@@ -85,7 +85,7 @@ def _provider_json(p):
         "services": [
             {"slug": ps.service.slug, "name": ps.service.name,
              "category": ps.service.category.slug,
-             "price_from": str(ps.price_from) if ps.price_from is not None else None}
+             "price_from": str(ps.price_from or ps.service.base_price) if (ps.price_from or ps.service.base_price) else None}
             for ps in p.offered_services.all()
         ],
     }
@@ -345,7 +345,16 @@ def provider_register(request):
         business_name=str(data.get("business_name", ""))[:120],
         experience_years=max(0, min(60, int(data.get("experience_years") or 0))),
         aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False,
-        aadhaar_photo=request.FILES.get("aadhaar_photo"))
+        aadhaar_photo=request.FILES.get("aadhaar_photo"),
+        profile_photo=request.FILES.get("profile_photo"),
+        work_photo_1=request.FILES.get("work_photo_1"),
+        work_photo_2=request.FILES.get("work_photo_2"),
+        work_photo_3=request.FILES.get("work_photo_3"),
+        pan_last4=re.sub(r"\D", "", str(data.get("pan_last4", "")))[-4:],
+        upi_id=str(data.get("upi_id", ""))[:80],
+        bank_account_last4=re.sub(r"\D", "", str(data.get("bank_account_last4", "")))[-4:],
+        address=str(data.get("address", ""))[:255],
+        date_of_birth=(data.get("date_of_birth") or None))
     # Offer every active service under the chosen work categories to start;
     # the professional can trim/prices later in profile settings.
     for svc in Service.objects.filter(category__in=categories, active=True):
