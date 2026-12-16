@@ -235,10 +235,34 @@ def booking_track(request, ref):
     return JsonResponse(_booking_json(booking))
 
 
+def _make_token(user):
+    from django.core import signing
+    return signing.dumps({"uid": user.id}, salt="nammawork-pro")
+
+
+def _user_from_token(request):
+    """Bearer token auth for the static worker site.
+
+    Browsers block cross-site session cookies (nammaworkpro -> onrender),
+    which caused "login required" right after a successful login.
+    """
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    from django.contrib.auth.models import User
+    from django.core import signing
+    try:
+        data = signing.loads(auth[7:], salt="nammawork-pro", max_age=60 * 60 * 24 * 30)
+    except signing.BadSignature:
+        return None
+    return User.objects.filter(pk=data.get("uid")).first()
+
+
 def _require_provider(request):
-    if not request.user.is_authenticated:
+    user = request.user if request.user.is_authenticated else _user_from_token(request)
+    if user is None or not user.is_authenticated:
         return None, JsonResponse({"error": "login required"}, status=401)
-    profile = getattr(request.user, "provider_profile", None)
+    profile = getattr(user, "provider_profile", None)
     if profile is None:
         return None, JsonResponse({"error": "professional account required"}, status=403)
     return profile, None
@@ -376,7 +400,8 @@ def provider_login(request):
         return JsonResponse(
             {"error": "your profile is waiting for admin approval"}, status=403)
     login(request, user)
-    return JsonResponse({"provider": _provider_me_json(profile)})
+    return JsonResponse({"provider": _provider_me_json(profile),
+                         "token": _make_token(user)})
 
 
 @csrf_exempt
