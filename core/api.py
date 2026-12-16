@@ -210,7 +210,7 @@ def booking_create(request):
     if data.get("service_slug"):
         service = Service.objects.filter(
             slug=data["service_slug"], active=True,
-            providerprofile=provider).first()
+            providers=provider).first()
         if service is None:
             return JsonResponse(
                 {"error": "this professional does not offer that service"}, status=400)
