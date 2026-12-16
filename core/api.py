@@ -85,7 +85,7 @@ def _provider_json(p):
         "services": [
             {"slug": ps.service.slug, "name": ps.service.name,
              "category": ps.service.category.slug,
-             "price_from": str(ps.price_from or ps.service.base_price) if (ps.price_from or ps.service.base_price) else None}
+             "price_from": str(ps.service.base_price or ps.price_from) if (ps.service.base_price or ps.price_from) else None}
             for ps in p.offered_services.all()
         ],
     }
