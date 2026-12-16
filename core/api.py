@@ -117,6 +117,13 @@ def _booking_json(b):
         "locality": b.locality.name if b.locality else None,
         "preferred_date": b.preferred_date.isoformat() if b.preferred_date else None,
         "preferred_time": b.preferred_time,
+        "customer_name": b.customer_name,
+        "area_detail": b.area_detail,
+        "notes": b.notes,
+        "latitude": b.latitude,
+        "longitude": b.longitude,
+        "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
+                     if b.latitude is not None and b.longitude is not None else None),
         "created_at": b.created_at.isoformat(),
     }
 
@@ -216,6 +223,8 @@ def booking_create(request):
         provider=provider, customer_name=name, customer_phone=phone,
         service=service, locality=locality,
         area_detail=str(data.get("area_detail", ""))[:200],
+        latitude=(float(data["latitude"]) if data.get("latitude") is not None else None),
+        longitude=(float(data["longitude"]) if data.get("longitude") is not None else None),
         preferred_time=str(data.get("preferred_time", ""))[:40],
         notes=str(data.get("notes", ""))[:1000],
         customer=request.user if request.user.is_authenticated else None,

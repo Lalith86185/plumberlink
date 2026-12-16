@@ -251,6 +251,10 @@ class Booking(models.Model):
     # Area/landmark only — never store or show an exact customer address publicly.
     area_detail = models.CharField(max_length=200, blank=True,
                                    help_text="Landmark / area, not the full address")
+    # Customer-shared current location at booking time. Shown only to the
+    # assigned worker (navigate button) and admin, never publicly.
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
     preferred_date = models.DateField(null=True, blank=True)
     preferred_time = models.CharField(max_length=40, blank=True,
                                       help_text="e.g. 'Morning', '2–4 PM'")
