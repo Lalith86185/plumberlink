@@ -9,7 +9,7 @@
 <div class="card">
   <p><strong>{{ b.ref_code }}</strong> <span class="status st-{{ b.status }}">{{ b.get_status_display }}</span>
      <span class="muted small">{{ b.created_at|date:"d M Y, g:i A" }}</span></p>
-  <p>👤 {{ b.customer_name }} · 📞 Contact via NammaWork (number hidden)<br>
+  <p>👤 {{ b.customer_name }} · 📞 Contact via NammaWork<br>
      {% if b.service %}{{ b.service.category.icon }} {{ b.service }}{% else %}General work{% endif %} · 📍 {{ b.locality|default:"" }} {{ b.area_detail }}<br>
      🕐 {{ b.preferred_date|date:"d M Y"|default:"ASAP" }} {{ b.preferred_time }}</p>
   {% if b.notes %}<p class="muted small">Note: {{ b.notes }}</p>{% endif %}
