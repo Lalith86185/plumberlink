@@ -87,6 +87,7 @@ urlpatterns = [
     path("api/v1/customer/bookings/<str:ref>/pay/", api.customer_pay_booking, name="api_customer_pay"),
     path("api/v1/provider/wallet/", api.provider_wallet, name="api_provider_wallet"),
     path("api/v1/provider/bookings/<str:ref>/request-payment/", api.provider_request_payment, name="api_provider_request_payment"),
+    path("api/v1/provider/bookings/<str:ref>/confirm-payment/", api.provider_confirm_payment, name="api_provider_confirm_payment"),
     path("api/v1/provider/register/", api.provider_register, name="api_provider_register"),
     path("api/v1/provider/digilocker/start/", api.digilocker_start, name="api_digilocker_start"),
     path("api/v1/provider/login/", api.provider_login, name="api_provider_login"),

@@ -1027,3 +1027,27 @@ def provider_request_payment(request, ref):
         return JsonResponse({"error": "start service before requesting payment"}, status=400)
     _settle_booking_payment(booking, "online")
     return JsonResponse(_booking_json(booking))
+
+
+@csrf_exempt
+@require_POST
+def provider_confirm_payment(request, ref):
+    """Worker confirms customer scanned QR and paid online. Only after this
+    can worker click Completed."""
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    from .models import WalletEntry
+    booking = (Booking.objects.select_related("provider", "service", "locality")
+               .filter(ref_code=ref, provider=profile).first())
+    if booking is None:
+        return JsonResponse({"error": "booking not found"}, status=404)
+    if booking.payment_method != "online" or booking.payment_status != "pending":
+        return JsonResponse({"error": "online payment is not pending"}, status=400)
+    booking.payment_status = "paid"
+    booking.save(update_fields=["payment_status", "updated_at"])
+    WalletEntry.objects.get_or_create(
+        booking=booking, entry_type="online_earning",
+        defaults={"provider": booking.provider, "amount": booking.worker_earning or 0,
+                  "note": f"Online earning for job {booking.ref_code}"})
+    return JsonResponse(_booking_json(booking))
