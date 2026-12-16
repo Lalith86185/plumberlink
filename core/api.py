@@ -826,6 +826,35 @@ def customer_otp_verify(request):
 
 @csrf_exempt
 @require_POST
+def customer_direct_login(request):
+    """Direct login (name + mobile, no OTP) - temporary, per owner 2026-12-16."""
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    name = str(data.get("name", "")).strip()
+    if len(phone) != 10:
+        return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
+    if not name:
+        return JsonResponse({"error": "enter your name"}, status=400)
+    profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is None:
+        from django.contrib.auth.models import User
+        from django.utils.crypto import get_random_string
+        user = User.objects.create_user(username="cust_" + phone,
+            password=get_random_string(32), first_name=name)
+        profile = CustomerProfile.objects.create(user=user, phone=phone)
+        Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
+    elif not profile.user.first_name:
+        profile.user.first_name = name
+        profile.user.save(update_fields=["first_name"])
+    login(request, profile.user)
+    return JsonResponse({"customer": _customer_json(profile), "token": _make_token(profile.user)})
+
+
+@csrf_exempt
+@require_POST
 def customer_logout(request):
     logout(request)
     return JsonResponse({"status": "logged out"})

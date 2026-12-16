@@ -80,6 +80,7 @@ urlpatterns = [
     path("api/v1/customer/otp-login/", api.customer_otp_login, name="api_customer_otp_login"),
     path("api/v1/customer/otp/send/", api.customer_otp_send, name="api_customer_otp_send"),
     path("api/v1/customer/otp/verify/", api.customer_otp_verify, name="api_customer_otp_verify"),
+    path("api/v1/customer/direct-login/", api.customer_direct_login, name="api_customer_direct_login"),
     path("api/v1/customer/logout/", api.customer_logout, name="api_customer_logout"),
     path("api/v1/customer/me/", api.customer_me, name="api_customer_me"),
     path("api/v1/customer/bookings/", api.customer_bookings, name="api_customer_bookings"),
