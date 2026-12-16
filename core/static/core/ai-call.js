@@ -7,14 +7,7 @@ function initAICall(callerType) {
   if (!$('#ai-start')) return;
   let transcript = '';
 
-  function aiSay(text) {
-    $('#ai-status').textContent = '🤖 ' + text;
-    try {
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'en-IN'; u.rate = 0.98;
-      speechSynthesis.cancel(); speechSynthesis.speak(u);
-    } catch (e) { /* voice output optional */ }
-  }
+  function aiSay(text) { $('#ai-status').textContent = text; }
 
   $('#ai-start').addEventListener('click', () => {
     aiSay('Namaste, welcome to NammaWork. I am your AI assistant. ' +
