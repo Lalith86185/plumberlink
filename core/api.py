@@ -226,6 +226,7 @@ def booking_create(request):
         latitude=(float(data["latitude"]) if data.get("latitude") is not None else None),
         longitude=(float(data["longitude"]) if data.get("longitude") is not None else None),
         preferred_time=str(data.get("preferred_time", ""))[:40],
+        preferred_date=(data.get("preferred_date") or None),
         notes=str(data.get("notes", ""))[:1000],
         customer=request.user if request.user.is_authenticated else None,
     )
