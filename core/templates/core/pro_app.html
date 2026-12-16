@@ -31,6 +31,7 @@
       <label>Password</label><input id="login-password" type="password" autocomplete="current-password">
       <button class="btn pro" id="login-btn">Login</button>
       <button class="btn secondary" data-go="register">New professional? Register free</button>
+      <button class="btn secondary" data-go="aicall">📞 Problem? Talk to AI</button>
       <p class="muted">Registration needs your phone number, your work, and
       Aadhaar verification through DigiLocker. Then admin approves your profile.</p>
      </div>
@@ -84,6 +85,25 @@
       <button class="btn secondary" id="refresh-btn">↻ Refresh jobs</button>
     </section>
 
+    <!-- AI CALL -->
+    <section id="view-aicall" class="view">
+      <div class="sheet">
+        <h2>📞 Talk to NammaWork AI</h2>
+        <p class="muted">AI will pick up, ask your problem, write it down and
+        share it with our team. Please wait <strong>30 minutes</strong> for our callback.</p>
+        <div id="ai-status" class="card muted">Tap the button to start the AI call.</div>
+        <button class="btn pro" id="ai-start">📞 Start AI Call</button>
+        <label>Your name</label><input id="ai-name" autocomplete="name">
+        <label>Mobile number (for callback)</label>
+        <input id="ai-phone" inputmode="tel" autocomplete="tel" placeholder="10-digit mobile">
+        <label>Your problem (AI writes it here — you can also type)</label>
+        <textarea id="ai-problem" rows="4" placeholder="e.g. Customer is not answering, payment pending"></textarea>
+        <label>Booking ID (optional)</label><input id="ai-booking" placeholder="NMW-XXXXXX">
+        <button class="btn pro" id="ai-send">Send to Team</button>
+        <div id="ai-result"></div>
+      </div>
+    </section>
+
     <!-- PROFILE -->
     <section id="view-profile" class="view">
       <h2>My profile</h2>
@@ -96,9 +116,12 @@
 
   <nav class="bottom pro" id="bottom-nav" style="display:none">
     <button data-go="jobs" class="active"><span class="icon">🧰</span>Jobs</button>
+    <button data-go="aicall"><span class="icon">📞</span>AI Call</button>
     <button data-go="profile"><span class="icon">👤</span>Profile</button>
   </nav>
 </div>
 <script src="{% static 'core/pro.js' %}"></script>
+<script src="{% static 'core/ai-call.js' %}"></script>
+<script>initAICall('worker');</script>
 </body>
 </html>

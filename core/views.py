@@ -24,8 +24,8 @@ from .forms import (
     ReviewForm, ServiceCategoryForm,
 )
 from .models import (
-    Booking, CustomerProfile, Earning, Locality, PlatformSettings, ProviderProfile, QRCode,
-    Review, Service, ServiceCategory,
+    AICallNote, Booking, CustomerProfile, Earning, Locality, PlatformSettings,
+    ProviderProfile, QRCode, Review, Service, ServiceCategory,
 )
 
 
@@ -517,6 +517,37 @@ def admin_bookings(request):
     return render(request, "core/a_bookings.html", {
         "bookings": qs[:200], "active_status": status,
         "status_choices": Booking.STATUS_CHOICES,
+    })
+
+
+@staff_member_required
+def admin_ai_calls(request):
+    """Team + admin inbox for AI call notes. Caller was promised 30 minutes."""
+    if request.method == "POST":
+        note = get_object_or_404(AICallNote, pk=request.POST.get("note_id"))
+        action = request.POST.get("action")
+        if action == "take":
+            note.assigned_to = request.user
+            note.status = AICallNote.STATUS_IN_PROGRESS
+            messages.success(request, f"You are handling {note.ref_code}.")
+        elif action == "resolve":
+            note.status = AICallNote.STATUS_RESOLVED
+            note.resolved_at = timezone.now()
+            if not note.assigned_to:
+                note.assigned_to = request.user
+            messages.success(request, f"{note.ref_code} marked resolved.")
+        elif action == "note":
+            note.team_notes = request.POST.get("team_notes", "")[:2000]
+            messages.success(request, "Team note saved.")
+        note.save()
+        return redirect("admin_ai_calls")
+    notes = (AICallNote.objects.select_related("assigned_to")
+             .order_by("status", "promised_by")[:200])
+    open_notes = [n for n in notes if n.status != AICallNote.STATUS_RESOLVED]
+    return render(request, "core/a_ai_calls.html", {
+        "notes": notes,
+        "open_count": len(open_notes),
+        "overdue_count": sum(1 for n in open_notes if n.is_overdue),
     })
 
 

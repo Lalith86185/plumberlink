@@ -1,0 +1,42 @@
+{% extends "core/a_base.html" %}
+{% block acontent %}
+<h1>📞 AI Call Notes</h1>
+<p class="muted">AI answered these calls, wrote down the problem, and told the
+caller to wait <strong>30 minutes</strong>. Team: call back before the promise time.</p>
+<p><strong>{{ open_count }} open</strong>
+{% if overdue_count %}· <strong style="color:#991b1b">{{ overdue_count }} OVERDUE (past 30 min)</strong>{% endif %}</p>
+
+{% for n in notes %}
+<div class="card" {% if n.is_overdue %}style="border:2px solid #dc2626"{% endif %}>
+  <p><strong>{{ n.ref_code }}</strong>
+    <span class="badge">{{ n.get_caller_type_display }}</span>
+    <span class="badge">{{ n.get_status_display }}</span>
+    {% if n.is_overdue %}<span class="badge" style="background:#fee2e2;color:#991b1b">⏰ OVERDUE</span>{% endif %}
+    <span class="muted small">· {{ n.created_at|date:"d M, h:i A" }} ·
+      promised by {{ n.promised_by|date:"h:i A" }}
+      {% if n.assigned_to %}· handling: {{ n.assigned_to.username }}{% endif %}</span></p>
+  <p>👤 {{ n.caller_name|default:"(name not given)" }} · 📞 <a href="tel:{{ n.caller_phone }}">{{ n.caller_phone }}</a>
+     {% if n.booking_ref %}· Booking {{ n.booking_ref }}{% endif %}</p>
+  <p><strong>Problem (written by AI):</strong><br>{{ n.problem }}</p>
+  {% if n.transcript %}<p class="muted small"><strong>Transcript:</strong><br>{{ n.transcript }}</p>{% endif %}
+  {% if n.team_notes %}<p class="small"><strong>Team note:</strong> {{ n.team_notes }}</p>{% endif %}
+  {% if n.status != "resolved" %}
+  <form method="post" class="inline-form">
+    {% csrf_token %}<input type="hidden" name="note_id" value="{{ n.id }}">
+    <div class="actions-row no-print">
+      {% if n.status == "new" %}<button class="btn btn-ok btn-sm" name="action" value="take">🙋 I will handle this</button>{% endif %}
+      <button class="btn btn-sm" name="action" value="resolve">✅ Resolved</button>
+    </div>
+  </form>
+  <form method="post" class="inline-form">
+    {% csrf_token %}<input type="hidden" name="note_id" value="{{ n.id }}">
+    <input type="text" name="team_notes" value="{{ n.team_notes }}" placeholder="Add team note…">
+    <button class="btn btn-ghost btn-sm" name="action" value="note">Save note</button>
+  </form>
+  {% endif %}
+</div>
+{% empty %}
+<div class="card"><p class="muted">No AI calls yet. When a customer or worker uses
+the AI call in the app, the note will appear here instantly for the whole team.</p></div>
+{% endfor %}
+{% endblock %}

@@ -84,6 +84,9 @@ urlpatterns = [
     path("api/v1/provider/bookings/<str:ref>/status/",
          api.provider_booking_status, name="api_provider_booking_status"),
     path("api/v1/admin/stats/", api.admin_stats, name="api_admin_stats"),
+    path("api/v1/ai-call/", api.ai_call_create, name="api_ai_call"),
+    path("api/v1/admin/ai-calls/", api.admin_ai_calls, name="api_admin_ai_calls"),
+    path("admin-panel/ai-calls/", v.admin_ai_calls, name="admin_ai_calls"),
     # Pilot media serving (images only; use object storage/CDN at real scale)
     re_path(r"^media/(?P<path>.*\.(png|jpg|jpeg|webp|gif))$", v.media_serve, name="media_serve"),
 ]

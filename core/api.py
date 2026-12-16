@@ -24,7 +24,8 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import Booking, Locality, ProviderProfile, Service, ServiceCategory
+from .models import (AICallNote, Booking, Locality, ProviderProfile, Service,
+                     ServiceCategory)
 
 MAX_PAGE_SIZE = 50
 
@@ -404,6 +405,79 @@ def provider_booking_status(request, ref):
     return JsonResponse(_booking_json(booking))
 
 
+@csrf_exempt
+@require_POST
+def ai_call_create(request):
+    """AI call intake: AI asks the problem, writes it down, promises 30 min.
+
+    The note is instantly visible to team + admin in the admin website
+    (AI Calls page). Used by the in-app AI call screen today; a telephony
+    provider (Exotel/Twilio) will post phone-call transcripts here later.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+
+    caller_type = str(data.get("caller_type", "")).strip()
+    phone = re.sub(r"\D", "", str(data.get("caller_phone", "")))
+    if phone.startswith("91") and len(phone) == 12:
+        phone = phone[2:]
+    problem = str(data.get("problem", "")).strip()
+    if caller_type not in (AICallNote.CALLER_CUSTOMER, AICallNote.CALLER_WORKER):
+        return JsonResponse({"error": "caller_type must be customer or worker"}, status=400)
+    if not re.fullmatch(r"[6-9]\d{9}", phone):
+        return JsonResponse({"error": "enter a valid 10-digit mobile number"}, status=400)
+    if len(problem) < 5:
+        return JsonResponse({"error": "please tell the problem in a few words"}, status=400)
+
+    note = AICallNote.objects.create(
+        caller_type=caller_type,
+        caller_name=str(data.get("caller_name", ""))[:120],
+        caller_phone=phone,
+        problem=problem[:2000],
+        transcript=str(data.get("transcript", ""))[:5000],
+        booking_ref=str(data.get("booking_ref", ""))[:16],
+        channel=data.get("channel") if data.get("channel") in
+        ("app_voice", "app_text", "phone") else "app_voice",
+        promised_by=timezone.now() + timedelta(minutes=30),
+    )
+    return JsonResponse({
+        "ref_code": note.ref_code,
+        "status": note.status,
+        "promised_by": note.promised_by.isoformat(),
+        "message": "Thank you. I have noted your problem and shared it with "
+                   "our team. Please wait for 30 minutes — our team will "
+                   "call you back on this number.",
+    }, status=201)
+
+
+@require_GET
+def admin_ai_calls(request):
+    """Team/admin: AI call notes, newest first, overdue flagged."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "login required"}, status=401)
+    if not request.user.is_staff:
+        return JsonResponse({"error": "staff access required"}, status=403)
+    qs = AICallNote.objects.select_related("assigned_to").order_by("-created_at")
+    status = request.GET.get("status", "").strip()
+    if status:
+        qs = qs.filter(status=status)
+    return _paginate(request, qs, lambda n: {
+        "ref_code": n.ref_code, "caller_type": n.caller_type,
+        "caller_name": n.caller_name, "caller_phone": n.caller_phone,
+        "problem": n.problem, "booking_ref": n.booking_ref,
+        "status": n.status, "is_overdue": n.is_overdue,
+        "promised_by": n.promised_by.isoformat(),
+        "created_at": n.created_at.isoformat(),
+        "assigned_to": n.assigned_to.username if n.assigned_to else None,
+    })
+
+
 @require_GET
 def admin_stats(request):
     """Admin website dashboard numbers. Staff/team only."""
@@ -419,6 +493,10 @@ def admin_stats(request):
             ProviderProfile.objects.filter(is_approved=False).count(),
         "bookings_total": Booking.objects.count(),
         "bookings_by_status": by_status,
+        "ai_calls_open": AICallNote.objects.exclude(
+            status=AICallNote.STATUS_RESOLVED).count(),
+        "ai_calls_overdue": sum(1 for n in AICallNote.objects.exclude(
+            status=AICallNote.STATUS_RESOLVED) if n.is_overdue),
         "categories_active": ServiceCategory.objects.filter(active=True).count(),
         "localities_active": Locality.objects.filter(active=True).count(),
     })

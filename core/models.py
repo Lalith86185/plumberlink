@@ -417,3 +417,63 @@ class Earning(models.Model):
 
     def __str__(self):
         return f"₹{self.amount} {self.get_kind_display()} — {self.provider}"
+
+
+class AICallNote(models.Model):
+    """Notes from an AI-answered call (customer or worker).
+
+    Flow (Lalith, 2026-12-16): AI picks the call, asks the problem,
+    writes it down, tells the caller to wait 30 minutes, and the note is
+    shared with the team + admin, who must act within that 30 minutes.
+    """
+
+    CALLER_CUSTOMER = "customer"
+    CALLER_WORKER = "worker"
+    CALLER_CHOICES = [(CALLER_CUSTOMER, "Customer"), (CALLER_WORKER, "Worker")]
+
+    STATUS_NEW = "new"
+    STATUS_IN_PROGRESS = "in_progress"
+    STATUS_RESOLVED = "resolved"
+    STATUS_CHOICES = [
+        (STATUS_NEW, "New — waiting for team"),
+        (STATUS_IN_PROGRESS, "Team is handling"),
+        (STATUS_RESOLVED, "Resolved"),
+    ]
+
+    ref_code = models.CharField(max_length=16, unique=True, default=_default_ref_code)
+    caller_type = models.CharField(max_length=10, choices=CALLER_CHOICES)
+    caller_name = models.CharField(max_length=120, blank=True)
+    caller_phone = models.CharField(max_length=20)
+    problem = models.TextField(help_text="What the AI wrote down from the call")
+    transcript = models.TextField(blank=True, help_text="Full call transcript, if available")
+    booking_ref = models.CharField(max_length=16, blank=True,
+                                   help_text="Related booking NMW code, if the caller gave one")
+    channel = models.CharField(
+        max_length=20, default="app_voice",
+        choices=[("app_voice", "App AI call"), ("app_text", "App typed"),
+                 ("phone", "Phone call (telephony)")])
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=STATUS_NEW)
+    assigned_to = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True,
+                                    related_name="ai_call_notes",
+                                    help_text="Team member handling this note")
+    team_notes = models.TextField(blank=True)
+    promised_by = models.DateTimeField(
+        help_text="Caller was told to wait 30 minutes — team must act by this time")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "promised_by"], name="aicall_status_sla_idx"),
+            models.Index(fields=["caller_phone", "-created_at"], name="aicall_phone_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.ref_code} — {self.caller_type} {self.caller_phone}: {self.problem[:60]}"
+
+    @property
+    def is_overdue(self):
+        from django.utils import timezone
+        return self.status != self.STATUS_RESOLVED and timezone.now() > self.promised_by

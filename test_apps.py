@@ -99,5 +99,45 @@ check("worker stored last4 + phone + work, pending approval",
       and "electrician" in [c.slug for c in prof.categories])
 User.objects.filter(username="regtestpro").delete()
 
+# AI call: AI notes problem, promises 30 min, note shared to team/admin.
+from datetime import timedelta
+
+from django.utils import timezone
+
+from core.models import AICallNote
+
+AICallNote.objects.filter(caller_phone="9876501234").delete()
+r = c.post("/api/v1/ai-call/", data=json.dumps({
+    "caller_type": "customer", "caller_name": "AI Test",
+    "caller_phone": "9876501234",
+    "problem": "Electrician did not come for my booking",
+    "transcript": "Electrician did not come for my booking",
+    "channel": "app_voice"}), content_type="application/json")
+check("AI call note created", r.status_code == 201, r.content.decode()[:200])
+check("AI tells caller to wait 30 minutes", "30 minutes" in r.json()["message"])
+note = AICallNote.objects.get(caller_phone="9876501234")
+check("AI note promised callback in ~30 min",
+      timedelta(minutes=29) < (note.promised_by - note.created_at)
+      < timedelta(minutes=31))
+check("AI note is new for team/admin", note.status == "new" and not note.is_overdue)
+
+r = c.post("/api/v1/ai-call/", data=json.dumps({
+    "caller_type": "worker", "caller_phone": "9876501234",
+    "problem": "Customer not answering phone"}), content_type="application/json")
+check("worker AI call note created", r.status_code == 201)
+
+r = c.get("/api/v1/admin/ai-calls/")
+check("AI notes blocked for non-staff", r.status_code in (401, 403))
+admin = User.objects.filter(is_staff=True).first()
+if admin:
+    c.force_login(admin)
+    r = c.get("/api/v1/admin/ai-calls/")
+    check("admin/team can see AI call notes",
+          r.status_code == 200 and r.json()["total"] >= 2)
+    r = c.get("/admin-panel/ai-calls/")
+    check("admin AI calls page loads",
+          r.status_code == 200 and "AI Call Notes" in r.content.decode())
+AICallNote.objects.filter(caller_phone="9876501234").delete()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 raise SystemExit(1 if failed else 0)

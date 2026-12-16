@@ -64,6 +64,25 @@
       <button class="btn secondary" data-go="providers">Back to professionals</button>
     </section>
 
+    <!-- AI CALL -->
+    <section id="view-aicall" class="view">
+      <div class="sheet">
+        <h2>📞 Talk to NammaWork AI</h2>
+        <p class="muted">AI will pick up, ask your problem, write it down and
+        share it with our team. Please wait <strong>30 minutes</strong> for our callback.</p>
+        <div id="ai-status" class="card muted">Tap the green button to start the AI call.</div>
+        <button class="btn" id="ai-start">📞 Start AI Call</button>
+        <label>Your name</label><input id="ai-name" autocomplete="name">
+        <label>Mobile number (for callback)</label>
+        <input id="ai-phone" inputmode="tel" autocomplete="tel" placeholder="10-digit mobile">
+        <label>Your problem (AI writes it here — you can also type)</label>
+        <textarea id="ai-problem" rows="4" placeholder="e.g. Electrician did not come, booking NMW-XXXXXX"></textarea>
+        <label>Booking ID (optional)</label><input id="ai-booking" placeholder="NMW-XXXXXX">
+        <button class="btn" id="ai-send">Send to Team</button>
+        <div id="ai-result"></div>
+      </div>
+    </section>
+
     <!-- TRACK -->
     <section id="view-track" class="view">
       <h2>Track your booking</h2>
@@ -78,8 +97,11 @@
     <button data-go="home" class="active"><span class="icon">🏠</span>Home</button>
     <button data-go="providers"><span class="icon">🔍</span>Professionals</button>
     <button data-go="track"><span class="icon">📦</span>My Booking</button>
+    <button data-go="aicall"><span class="icon">📞</span>AI Call</button>
   </nav>
 </div>
 <script src="{% static 'core/customer.js' %}"></script>
+<script src="{% static 'core/ai-call.js' %}"></script>
+<script>initAICall('customer');</script>
 </body>
 </html>
