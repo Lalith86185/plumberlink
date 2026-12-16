@@ -657,6 +657,59 @@ def customer_login(request):
                          "token": _make_token(user)})
 
 
+FIREBASE_PROJECT_ID = "nammawork-304b3"
+
+
+def _verify_firebase_phone_token(id_token):
+    """Verify a Firebase phone-auth ID token; return 10-digit phone or None."""
+    import urllib.request
+    try:
+        import jwt
+        from jwt import PyJWKClient
+    except ImportError:
+        return None
+    try:
+        jwk_client = PyJWKClient(
+            "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
+        signing_key = jwk_client.get_signing_key_from_jwt(id_token)
+        claims = jwt.decode(
+            id_token, signing_key.key, algorithms=["RS256"],
+            audience=FIREBASE_PROJECT_ID,
+            issuer="https://securetoken.google.com/" + FIREBASE_PROJECT_ID)
+    except Exception:
+        return None
+    phone = re.sub(r"\D", "", str(claims.get("phone_number", "")))[-10:]
+    return phone if len(phone) == 10 else None
+
+
+@csrf_exempt
+@require_POST
+def customer_otp_login(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = _verify_firebase_phone_token(str(data.get("id_token", "")))
+    if not phone:
+        return JsonResponse({"error": "OTP verification failed. Please try again."}, status=401)
+    name = str(data.get("name", "")).strip()
+    profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is None:
+        from django.contrib.auth.models import User
+        from django.utils.crypto import get_random_string
+        user = User.objects.create_user(
+            username="cust_" + phone, password=get_random_string(32),
+            first_name=name or "Customer")
+        profile = CustomerProfile.objects.create(user=user, phone=phone)
+        Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
+    elif name and not profile.user.first_name:
+        profile.user.first_name = name
+        profile.user.save(update_fields=["first_name"])
+    login(request, profile.user)
+    return JsonResponse({"customer": _customer_json(profile),
+                         "token": _make_token(profile.user)})
+
+
 @csrf_exempt
 @require_POST
 def customer_logout(request):

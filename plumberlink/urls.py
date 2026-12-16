@@ -77,6 +77,7 @@ urlpatterns = [
     path("api/v1/bookings/<str:ref>/", api.booking_track, name="api_booking_track"),
     path("api/v1/customer/register/", api.customer_register, name="api_customer_register"),
     path("api/v1/customer/login/", api.customer_login, name="api_customer_login"),
+    path("api/v1/customer/otp-login/", api.customer_otp_login, name="api_customer_otp_login"),
     path("api/v1/customer/logout/", api.customer_logout, name="api_customer_logout"),
     path("api/v1/customer/me/", api.customer_me, name="api_customer_me"),
     path("api/v1/customer/bookings/", api.customer_bookings, name="api_customer_bookings"),
