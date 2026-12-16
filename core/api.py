@@ -124,6 +124,7 @@ def _booking_json(b):
         "longitude": b.longitude,
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
+        "service_charge": str(b.service.base_price) if b.service and b.service.base_price else None,
         "created_at": b.created_at.isoformat(),
     }
 
