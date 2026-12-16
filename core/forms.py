@@ -27,6 +27,14 @@ class ProviderRegistrationForm(UserCreationForm):
     business_name = forms.CharField(max_length=120, required=False,
                                     label="Business / shop name (optional)")
     phone = forms.CharField(max_length=20, label="Mobile number (shown to customers)")
+    aadhaar_last4 = forms.CharField(
+        max_length=4, label="Aadhaar card — last 4 digits only",
+        help_text="Do NOT enter the full Aadhaar number. Full verification "
+                  "happens through DigiLocker.")
+    digilocker_consent = forms.BooleanField(
+        label="I agree to verify my Aadhaar through DigiLocker",
+        help_text="Your profile goes live only after Aadhaar verification "
+                  "and admin approval.")
     areas = forms.ModelMultipleChoiceField(
         queryset=Locality.objects.filter(active=True),
         widget=forms.CheckboxSelectMultiple, label="Areas you serve")
@@ -49,6 +57,13 @@ class ProviderRegistrationForm(UserCreationForm):
 
     def clean_phone(self):
         return clean_indian_phone(self.cleaned_data["phone"])
+
+    def clean_aadhaar_last4(self):
+        value = re.sub(r"\D", "", self.cleaned_data["aadhaar_last4"] or "")
+        if not re.fullmatch(r"\d{4}", value):
+            raise forms.ValidationError(
+                "Enter only the last 4 digits of your Aadhaar card.")
+        return value
 
     def clean(self):
         cleaned = super().clean()
@@ -76,6 +91,8 @@ class ProviderRegistrationForm(UserCreationForm):
                 display_name=self.cleaned_data["display_name"],
                 business_name=self.cleaned_data["business_name"],
                 phone=self.cleaned_data["phone"],
+                aadhaar_last4=self.cleaned_data["aadhaar_last4"],
+                aadhaar_verified=False,  # DigiLocker step still pending
                 experience_years=self.cleaned_data["experience_years"],
                 bio=self.cleaned_data["bio"],
                 emergency_available=self.cleaned_data["emergency_available"],

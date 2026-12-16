@@ -30,8 +30,37 @@
       <label>Username</label><input id="login-username" autocomplete="username">
       <label>Password</label><input id="login-password" type="password" autocomplete="current-password">
       <button class="btn pro" id="login-btn">Login</button>
-      <a class="btn secondary" href="/provider/register/">New professional? Register free</a>
-      <p class="muted">After registration, admin approves your profile. Then customers can book you.</p>
+      <button class="btn secondary" data-go="register">New professional? Register free</button>
+      <p class="muted">Registration needs your phone number, your work, and
+      Aadhaar verification through DigiLocker. Then admin approves your profile.</p>
+     </div>
+    </section>
+
+    <!-- REGISTER: phone + what work + Aadhaar via DigiLocker -->
+    <section id="view-register" class="view">
+     <div class="sheet">
+      <h2>Register as a professional</h2>
+      <label>Your name</label><input id="reg-name" autocomplete="name">
+      <label>Mobile number</label>
+      <input id="reg-phone" inputmode="tel" autocomplete="tel" placeholder="10-digit mobile number">
+      <label>What work do you do?</label>
+      <div id="reg-work" class="chips" style="flex-wrap:wrap;overflow:visible"></div>
+      <label>Your locality</label><select id="reg-area"></select>
+      <label>Years of experience</label>
+      <input id="reg-exp" type="number" min="0" max="60" value="1">
+      <label>🪪 Aadhaar card — last 4 digits only</label>
+      <input id="reg-aadhaar" inputmode="numeric" maxlength="4" placeholder="e.g. 1234">
+      <p class="muted">Do not enter the full Aadhaar number here. Full verification
+      happens safely through <strong>DigiLocker</strong> in the next step.</p>
+      <label style="display:flex;gap:10px;align-items:flex-start;font-weight:600">
+        <input id="reg-consent" type="checkbox" style="width:auto;margin-top:3px">
+        <span>I agree to verify my Aadhaar through DigiLocker</span>
+      </label>
+      <label>Username</label><input id="reg-username" autocomplete="username">
+      <label>Create password</label>
+      <input id="reg-password" type="password" autocomplete="new-password" placeholder="8+ characters">
+      <button class="btn pro" id="register-btn">Register &amp; Verify Aadhaar</button>
+      <button class="btn secondary" data-go="login">Already registered? Login</button>
      </div>
     </section>
 

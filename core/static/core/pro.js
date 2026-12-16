@@ -118,6 +118,47 @@ $('#logout-btn').addEventListener('click', async () => {
   show('login');
 });
 
+// ---- Registration: phone + what work + Aadhaar (DigiLocker) ----
+const selectedWork = new Set();
+async function loadRegisterOptions() {
+  try {
+    const [cats, locs] = await Promise.all([
+      api('/api/v1/categories/'), api('/api/v1/localities/')]);
+    $('#reg-work').innerHTML = cats.results.map(c =>
+      `<button type="button" class="chip" data-work="${esc(c.slug)}">${esc(c.icon)} ${esc(c.name)}</button>`).join('');
+    document.querySelectorAll('[data-work]').forEach(chip =>
+      chip.addEventListener('click', () => {
+        const slug = chip.dataset.work;
+        selectedWork.has(slug) ? selectedWork.delete(slug) : selectedWork.add(slug);
+        chip.classList.toggle('selected', selectedWork.has(slug));
+      }));
+    $('#reg-area').innerHTML = locs.results.map(l =>
+      `<option value="${esc(l.slug)}">${esc(l.name)}</option>`).join('');
+  } catch (e) { /* options load again on next open */ }
+}
+loadRegisterOptions();
+
+$('#register-btn').addEventListener('click', async () => {
+  const btn = $('#register-btn'); btn.disabled = true;
+  try {
+    const data = await post('/api/v1/provider/register/', {
+      display_name: $('#reg-name').value.trim(),
+      phone: $('#reg-phone').value.trim(),
+      work: [...selectedWork],
+      areas: [$('#reg-area').value].filter(Boolean),
+      experience_years: Number($('#reg-exp').value || 0),
+      aadhaar_last4: $('#reg-aadhaar').value.trim(),
+      digilocker_consent: $('#reg-consent').checked,
+      username: $('#reg-username').value.trim(),
+      password: $('#reg-password').value,
+    });
+    msg(data.message + (data.digilocker_configured
+      ? '' : ' DigiLocker connection is pending, so admin will verify manually.'), true);
+    show('login');
+  } catch (e) { msg(e.message); }
+  btn.disabled = false;
+});
+
 // Already logged in? Go straight to jobs.
 api('/api/v1/provider/me/').then(d => enterApp(d.provider)).catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/pro-app/sw.js');

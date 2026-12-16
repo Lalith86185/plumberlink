@@ -73,6 +73,7 @@ def _provider_json(p):
         "emergency_available": p.emergency_available,
         "rating_avg": p.rating_avg,
         "rating_count": p.rating_count,
+        "aadhaar_verified": p.aadhaar_verified,
         "is_demo": p.is_demo,
         "categories": [c.slug for c in p.categories],
         "areas": [a.slug for a in p.areas.all()],
@@ -222,6 +223,106 @@ def _require_provider(request):
     return profile, None
 
 
+@csrf_exempt
+@require_POST
+def provider_register(request):
+    """Pro app registration: phone + what work + Aadhaar (DigiLocker step).
+
+    Only Aadhaar last-4 is stored. The profile stays unapproved until
+    DigiLocker verification succeeds and admin approves.
+    """
+    import os
+
+    from django.contrib.auth.models import User
+
+    from .models import Locality as _Locality
+
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+
+    name = str(data.get("display_name", "")).strip()
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))
+    if phone.startswith("91") and len(phone) == 12:
+        phone = phone[2:]
+    aadhaar_last4 = re.sub(r"\D", "", str(data.get("aadhaar_last4", "")))
+    work = data.get("work") or []          # category slugs: electrician, carpenter...
+    areas = data.get("areas") or []        # locality slugs
+
+    if not name or not username or len(password) < 8:
+        return JsonResponse(
+            {"error": "name, username and password (8+ characters) required"}, status=400)
+    if not re.fullmatch(r"[6-9]\d{9}", phone):
+        return JsonResponse({"error": "enter a valid 10-digit mobile number"}, status=400)
+    if not re.fullmatch(r"\d{4}", aadhaar_last4):
+        return JsonResponse(
+            {"error": "enter only the last 4 digits of your Aadhaar card"}, status=400)
+    if not data.get("digilocker_consent"):
+        return JsonResponse(
+            {"error": "please agree to Aadhaar verification through DigiLocker"},
+            status=400)
+    categories = list(ServiceCategory.objects.filter(slug__in=work, active=True))
+    if not categories:
+        return JsonResponse(
+            {"error": "choose what work you do (electrician, carpenter, ...)"},
+            status=400)
+    if User.objects.filter(username=username).exists():
+        return JsonResponse({"error": "username already taken"}, status=400)
+
+    user = User.objects.create_user(username=username, password=password)
+    profile = ProviderProfile.objects.create(
+        user=user, display_name=name, phone=phone,
+        business_name=str(data.get("business_name", ""))[:120],
+        experience_years=max(0, min(60, int(data.get("experience_years") or 0))),
+        aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False)
+    # Offer every active service under the chosen work categories to start;
+    # the professional can trim/prices later in profile settings.
+    for svc in Service.objects.filter(category__in=categories, active=True):
+        profile.offered_services.create(service=svc)
+    if areas:
+        profile.areas.set(_Locality.objects.filter(slug__in=areas, active=True))
+
+    return JsonResponse({
+        "status": "registered",
+        "next_step": "aadhaar_verification",
+        "digilocker_configured": bool(os.environ.get("DIGILOCKER_CLIENT_ID")),
+        "message": "Registered. Next: verify Aadhaar through DigiLocker, "
+                   "then admin approval. Your profile is not live yet.",
+        "provider": _provider_json(profile),
+    }, status=201)
+
+
+@csrf_exempt
+@require_POST
+def digilocker_start(request):
+    """Start DigiLocker Aadhaar verification for a logged-in professional.
+
+    Requires DigiLocker partner credentials (DIGILOCKER_CLIENT_ID/SECRET)
+    from DigiLocker/Setu. Until configured this returns a clear 501 —
+    verification is never faked.
+    """
+    import os
+
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    if profile.aadhaar_verified:
+        return JsonResponse({"status": "already_verified"})
+    if not os.environ.get("DIGILOCKER_CLIENT_ID"):
+        return JsonResponse({
+            "error": "DigiLocker verification is not connected yet. "
+                     "Admin will verify your Aadhaar manually for now.",
+            "aadhaar_last4": profile.aadhaar_last4,
+            "status": "pending_manual_verification",
+        }, status=501)
+    return JsonResponse(
+        {"error": "DigiLocker redirect flow to be wired with partner credentials"},
+        status=501)
+
+
 @csrf_exempt  # app login; add rate-limiting + OTP/JWT before public launch
 @require_POST
 def provider_login(request):
@@ -258,7 +359,9 @@ def provider_me(request):
         return err
     return JsonResponse({"provider": _provider_json(profile),
                          "is_approved": profile.is_approved,
-                         "is_available": profile.is_available})
+                         "is_available": profile.is_available,
+                         "aadhaar_last4": profile.aadhaar_last4,
+                         "aadhaar_verified": profile.aadhaar_verified})
 
 
 @require_GET

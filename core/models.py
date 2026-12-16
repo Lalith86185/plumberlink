@@ -124,6 +124,19 @@ class ProviderProfile(models.Model):
         help_text="Comma-separated, e.g. Mon,Tue,Wed,Thu,Fri,Sat",
     )
 
+    # Aadhaar verification via DigiLocker. NEVER store the full Aadhaar
+    # number — only last 4 digits + verification status/reference.
+    aadhaar_last4 = models.CharField(max_length=4, blank=True,
+                                     help_text="Last 4 digits only, for matching")
+    aadhaar_verified = models.BooleanField(
+        default=False, help_text="True only after DigiLocker (or admin manual) verification")
+    aadhaar_verification_method = models.CharField(
+        max_length=20, blank=True,
+        choices=[("digilocker", "DigiLocker"), ("manual", "Admin manual check")])
+    aadhaar_verified_at = models.DateTimeField(null=True, blank=True)
+    digilocker_reference = models.CharField(
+        max_length=120, blank=True, help_text="DigiLocker transaction reference, if any")
+
     is_available = models.BooleanField(default=True, help_text="Master on/off switch for new bookings")
     is_approved = models.BooleanField(default=False, help_text="Admin approval — unapproved profiles are hidden")
     is_featured = models.BooleanField(default=False, help_text="Pinned to the top of listings")

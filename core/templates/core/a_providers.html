@@ -15,6 +15,9 @@
     {% if p.is_listed %}<span class="badge">Listed</span>{% else %}<span class="badge" style="background:#fee2e2;color:#991b1b">Hidden</span>{% endif %}
     <span class="muted small">· {{ p.user.username }} · since {{ p.created_at|date:"d M Y" }}</span></p>
   <p class="small">📞 {{ p.phone }} · {{ p.experience_years }} yrs · {{ p.areas.all|join:", " }}<br>
+     🪪 Aadhaar {% if p.aadhaar_last4 %}••{{ p.aadhaar_last4 }}{% else %}not given{% endif %} —
+     {% if p.aadhaar_verified %}<strong>Verified ({{ p.aadhaar_verification_method }})</strong>
+     {% else %}<strong style="color:#991b1b">NOT verified — verify via DigiLocker/manual before approving</strong>{% endif %}<br>
      <span class="muted">{{ p.bio|truncatewords:20 }}</span></p>
   <form method="post" class="inline-form">
     {% csrf_token %}<input type="hidden" name="provider_id" value="{{ p.id }}">

@@ -71,5 +71,33 @@ r = c.get("/api/v1/provider/me/")
 check("pro me blocked after logout", r.status_code == 401)
 
 User.objects.filter(username="apptestpro").delete()
+
+# Worker registration: phone + what work + Aadhaar last4 + DigiLocker consent.
+User.objects.filter(username="regtestpro").delete()
+base = {"display_name": "Reg Test", "username": "regtestpro",
+        "password": "test-pass-123", "phone": "9876543210",
+        "work": ["electrician"], "aadhaar_last4": "1234",
+        "digilocker_consent": True}
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {**base, "aadhaar_last4": "123456789012"}), content_type="application/json")
+check("full Aadhaar number rejected (last4 only)", r.status_code == 400)
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {**base, "work": []}), content_type="application/json")
+check("registration without work rejected", r.status_code == 400)
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {**base, "digilocker_consent": False}), content_type="application/json")
+check("registration without DigiLocker consent rejected", r.status_code == 400)
+r = c.post("/api/v1/provider/register/", data=json.dumps(base),
+           content_type="application/json")
+check("worker registration ok", r.status_code == 201, r.content.decode()[:200])
+check("new worker not Aadhaar-verified yet",
+      r.json()["provider"]["aadhaar_verified"] is False)
+prof = ProviderProfile.objects.get(user__username="regtestpro")
+check("worker stored last4 + phone + work, pending approval",
+      prof.aadhaar_last4 == "1234" and prof.phone == "9876543210"
+      and not prof.is_approved
+      and "electrician" in [c.slug for c in prof.categories])
+User.objects.filter(username="regtestpro").delete()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 raise SystemExit(1 if failed else 0)
