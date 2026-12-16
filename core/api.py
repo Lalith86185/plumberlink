@@ -88,6 +88,22 @@ def _provider_json(p):
     }
 
 
+def _provider_me_json(p):
+    """Own account details - only ever returned to the logged-in worker."""
+    d = _provider_json(p)
+    d.update({
+        "username": p.user.username,
+        "email": p.user.email,
+        "phone": p.phone,
+        "phone_verified": p.phone_verified,
+        "aadhaar_last4": p.aadhaar_last4,
+        "aadhaar_photo_uploaded": bool(p.aadhaar_photo),
+        "is_approved": p.is_approved,
+        "is_available": p.is_available,
+    })
+    return d
+
+
 def _booking_json(b):
     return {
         "ref_code": b.ref_code,
@@ -285,7 +301,8 @@ def provider_register(request):
             {"error": "this mobile number is already registered. "
                       "Use your own number, or login if this is you."}, status=400)
 
-    user = User.objects.create_user(username=username, password=password)
+    email = str(data.get("email", "")).strip()
+    user = User.objects.create_user(username=username, password=password, email=email)
     profile = ProviderProfile.objects.create(
         user=user, display_name=name, phone=phone,
         business_name=str(data.get("business_name", ""))[:120],
@@ -356,7 +373,7 @@ def provider_login(request):
         return JsonResponse(
             {"error": "your profile is waiting for admin approval"}, status=403)
     login(request, user)
-    return JsonResponse({"provider": _provider_json(profile)})
+    return JsonResponse({"provider": _provider_me_json(profile)})
 
 
 @csrf_exempt
@@ -371,7 +388,7 @@ def provider_me(request):
     profile, err = _require_provider(request)
     if err:
         return err
-    return JsonResponse({"provider": _provider_json(profile),
+    return JsonResponse({"provider": _provider_me_json(profile),
                          "is_approved": profile.is_approved,
                          "is_available": profile.is_available,
                          "aadhaar_last4": profile.aadhaar_last4,
