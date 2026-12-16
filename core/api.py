@@ -69,7 +69,8 @@ def _provider_json(p):
         "id": p.id,
         "display_name": p.display_name,
         "business_name": p.business_name,
-        "phone": p.phone,
+        "phone": None,  # real phone numbers are never shown publicly
+        "contact": "in_app_ai_call",
         "experience_years": p.experience_years,
         "emergency_available": p.emergency_available,
         "rating_avg": p.rating_avg,

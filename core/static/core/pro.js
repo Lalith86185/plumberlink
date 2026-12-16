@@ -95,7 +95,7 @@ function enterApp(provider) {
     <div class="muted">${esc(provider.business_name || 'Local professional')}</div></div></div>
     <p>${provider.categories.map(c => `<span class="badge">${esc(c)}</span>`).join(' ')}</p>
     <p class="muted">Areas: ${provider.areas.map(esc).join(', ') || 'Bengaluru'}<br>
-    Experience: ${provider.experience_years} years · Phone: ${esc(provider.phone)}</p></div>`;
+    Experience: ${provider.experience_years} years</p></div>`;
   $('#bottom-nav').style.display = 'flex';
   show('jobs'); loadJobs();
 }

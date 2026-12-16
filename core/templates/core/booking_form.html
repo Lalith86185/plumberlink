@@ -2,7 +2,7 @@
 {% block title %}Request booking — {{ provider.display_name }}{% endblock %}
 {% block content %}
 <h1>Request a booking</h1>
-<p class="muted">With <strong>{{ provider.display_name }}</strong>{% if provider.business_name %} ({{ provider.business_name }}){% endif %} · {% for c in provider.categories %}{{ c.icon }} {{ c.name }}{% if not forloop.last %}, {% endif %}{% endfor %} · <a href="tel:{{ provider.phone }}">📞 {{ provider.phone }}</a></p>
+<p class="muted">With <strong>{{ provider.display_name }}</strong>{% if provider.business_name %} ({{ provider.business_name }}){% endif %} · {% for c in provider.categories %}{{ c.icon }} {{ c.name }}{% if not forloop.last %}, {% endif %}{% endfor %}</p>
 <div class="card">
 <form method="post">
   {% csrf_token %}

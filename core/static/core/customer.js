@@ -72,7 +72,7 @@ async function findProviders() {
         ${p.emergency_available ? '<span class="badge warn">🚨 Emergency</span>' : ''}
         ${p.aadhaar_verified ? '<span class="badge done">🪪 Aadhaar Verified</span>' : ''}</div>
         <div class="actions">
-          <a href="tel:${esc(p.phone)}">📞 Call</a>
+          <a href="#" onclick="show('aicall');return false;">📞 AI Call</a>
           <button class="book" onclick="openProvider(${p.id})">Book Now</button>
         </div>
       </div>`).join('')

@@ -17,7 +17,7 @@
   {% endif %}
 
   <table class="tbl">
-    <tr><th>Professional</th><td><a href="{% url 'professional_detail' booking.provider.id %}">{{ booking.provider.display_name }}</a> · <a href="tel:{{ booking.provider.phone }}">📞 {{ booking.provider.phone }}</a></td></tr>
+    <tr><th>Professional</th><td><a href="{% url 'professional_detail' booking.provider.id %}">{{ booking.provider.display_name }}</a></td></tr>
     <tr><th>Service</th><td>{% if booking.service %}{{ booking.service.category.icon }} {{ booking.service.category.name }} — {{ booking.service }}{% else %}General work{% endif %}</td></tr>
     <tr><th>Locality</th><td>{{ booking.locality|default:"—" }}{% if booking.area_detail %} ({{ booking.area_detail }}){% endif %}</td></tr>
     <tr><th>Preferred slot</th><td>{{ booking.preferred_date|date:"d M Y"|default:"—" }} {{ booking.preferred_time }}</td></tr>
