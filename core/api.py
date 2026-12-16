@@ -520,6 +520,11 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": f"cannot move from {booking.status} to {new_status or '(empty)'}"},
             status=400)
+    if new_status == "completed" and str(data.get("payment_method", "")).strip() == "online" \
+            and booking.payment_status != "paid":
+        return JsonResponse(
+            {"error": "Customer online payment is not done yet. Complete after payment."},
+            status=403)
     if new_status == "accepted" and _wallet_balance(profile) <= -WALLET_DUE_LIMIT:
         return JsonResponse(
             {"error": "Commission due is more than ₹500. Please pay commission to accept new jobs."},
@@ -956,7 +961,8 @@ def _settle_booking_payment(booking, method):
             defaults={"provider": booking.provider, "amount": -commission,
                       "note": f"20% commission due for cash job {booking.ref_code}"})
     else:
-        booking.payment_status = "pending"
+        if booking.payment_status != "paid":
+            booking.payment_status = "pending"
     booking.save(update_fields=["final_amount", "commission_amount", "worker_earning",
                                 "payment_method", "payment_status", "updated_at"])
 
@@ -974,7 +980,7 @@ def customer_pay_booking(request, ref):
                .filter(ref_code=ref).first())
     if booking is None or not booking.customer_phone.endswith(profile.phone):
         return JsonResponse({"error": "booking not found"}, status=404)
-    if booking.status != "completed" or booking.payment_method != "online":
+    if booking.status not in ("in_progress", "completed") or booking.payment_method != "online":
         return JsonResponse({"error": "online payment is not pending for this booking"},
                             status=400)
     if booking.payment_status == "paid":
@@ -1003,3 +1009,21 @@ def provider_wallet(request):
                          "due_limit": WALLET_DUE_LIMIT,
                          "blocked": balance <= -WALLET_DUE_LIMIT,
                          "entries": entries})
+
+
+@csrf_exempt
+@require_POST
+def provider_request_payment(request, ref):
+    """Worker requests online payment before completing. Job stays in progress
+    until customer pays; only then worker can click Completed."""
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    booking = (Booking.objects.select_related("provider", "service", "locality")
+               .filter(ref_code=ref, provider=profile).first())
+    if booking is None:
+        return JsonResponse({"error": "booking not found"}, status=404)
+    if booking.status != "in_progress":
+        return JsonResponse({"error": "start service before requesting payment"}, status=400)
+    _settle_booking_payment(booking, "online")
+    return JsonResponse(_booking_json(booking))
