@@ -710,6 +710,84 @@ def customer_otp_login(request):
                          "token": _make_token(profile.user)})
 
 
+def _startmessaging(path, payload):
+    import os
+    import urllib.error
+    import urllib.request
+    api_key = os.environ.get("STARTMESSAGING_API_KEY", "")
+    if not api_key:
+        return None, "OTP service is being set up. Please try again shortly."
+    req = urllib.request.Request(
+        "https://api.startmessaging.com" + path,
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": "Bearer " + api_key,
+                 "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode()), None
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode())
+            return None, body.get("message") or body.get("error") or "OTP service error"
+        except Exception:
+            return None, "OTP service error. Please try again."
+    except Exception:
+        return None, "Could not reach OTP service. Please try again."
+
+
+@csrf_exempt
+@require_POST
+def customer_otp_send(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    if len(phone) != 10:
+        return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
+    result, err = _startmessaging("/v1/auth/send-otp", {
+        "phone": "+91" + phone, "channel": "auto",
+        "otp_length": 6, "expiry_seconds": 300, "sender_name": "NammaWork"})
+    if err:
+        return JsonResponse({"error": err}, status=502)
+    return JsonResponse({"request_id": result.get("request_id"),
+                         "channel": result.get("channel"),
+                         "expires_at": result.get("expires_at")})
+
+
+@csrf_exempt
+@require_POST
+def customer_otp_verify(request):
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    result, err = _startmessaging("/v1/auth/verify-otp", {
+        "request_id": str(data.get("request_id", "")),
+        "otp": str(data.get("otp", "")).strip()})
+    if err or not result.get("verified"):
+        return JsonResponse({"error": err or "Wrong OTP. Please try again."}, status=401)
+    phone = re.sub(r"\D", "", str(result.get("phone", "")))[-10:]
+    if len(phone) != 10:
+        return JsonResponse({"error": "OTP verification failed"}, status=401)
+    name = str(data.get("name", "")).strip()
+    profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is None:
+        from django.contrib.auth.models import User
+        from django.utils.crypto import get_random_string
+        user = User.objects.create_user(
+            username="cust_" + phone, password=get_random_string(32),
+            first_name=name or "Customer")
+        profile = CustomerProfile.objects.create(user=user, phone=phone)
+        Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
+    elif name and not profile.user.first_name:
+        profile.user.first_name = name
+        profile.user.save(update_fields=["first_name"])
+    login(request, profile.user)
+    return JsonResponse({"customer": _customer_json(profile),
+                         "token": _make_token(profile.user)})
+
+
 @csrf_exempt
 @require_POST
 def customer_logout(request):
