@@ -716,6 +716,9 @@ def _mc_token():
     import urllib.parse
     import urllib.request
     cid = os.environ.get("MC_CUSTOMER_ID", "")
+    auth_token = os.environ.get("MC_AUTH_TOKEN", "")
+    if cid and auth_token:
+        return cid, auth_token, None
     password = os.environ.get("MC_PASSWORD", "")
     email = os.environ.get("MC_EMAIL", "")
     if not cid or not password:
