@@ -125,6 +125,10 @@ def _booking_json(b):
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
         "service_charge": str(b.service.base_price) if b.service and b.service.base_price else None,
+        "final_amount": str(b.final_amount) if b.final_amount else None,
+        "payment_method": b.payment_method, "payment_status": b.payment_status,
+        "commission_amount": str(b.commission_amount) if b.commission_amount else None,
+        "worker_earning": str(b.worker_earning) if b.worker_earning else None,
         "created_at": b.created_at.isoformat(),
     }
 
@@ -516,8 +520,23 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": f"cannot move from {booking.status} to {new_status or '(empty)'}"},
             status=400)
+    if new_status == "accepted" and _wallet_balance(profile) <= -WALLET_DUE_LIMIT:
+        return JsonResponse(
+            {"error": "Commission due is more than ₹500. Please pay commission to accept new jobs."},
+            status=403)
     booking.status = new_status
     booking.save(update_fields=["status", "updated_at"])
+    if new_status == "completed":
+        method = str(data.get("payment_method", "cash")).strip()
+        if method not in ("cash", "online"):
+            method = "cash"
+        if data.get("final_amount"):
+            from decimal import Decimal, InvalidOperation
+            try:
+                booking.final_amount = Decimal(str(data["final_amount"]))
+            except InvalidOperation:
+                pass
+        _settle_booking_payment(booking, method)
     return JsonResponse(_booking_json(booking))
 
 
@@ -902,3 +921,85 @@ def customer_bookings(request):
         else:
             ongoing.append(item)
     return JsonResponse({"ongoing": ongoing, "previous": previous})
+
+
+COMMISSION_PERCENT = 20
+WALLET_DUE_LIMIT = 500
+
+
+def _wallet_balance(profile):
+    from django.db.models import Sum
+    from .models import WalletEntry
+    return WalletEntry.objects.filter(provider=profile).aggregate(
+        s=Sum("amount"))["s"] or 0
+
+
+def _settle_booking_payment(booking, method):
+    """Hybrid payment: cash -> worker owes 20% commission in wallet.
+    Online -> pending until customer pays, then worker earning credited."""
+    from decimal import Decimal, ROUND_HALF_UP
+    from .models import WalletEntry
+    amount = booking.final_amount or (
+        booking.service.base_price if booking.service and booking.service.base_price
+        else Decimal("0"))
+    amount = Decimal(amount).quantize(Decimal("0.01"))
+    commission = (amount * COMMISSION_PERCENT / 100).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP)
+    booking.final_amount = amount
+    booking.commission_amount = commission
+    booking.worker_earning = amount - commission
+    booking.payment_method = method
+    if method == "cash":
+        booking.payment_status = "paid"
+        WalletEntry.objects.get_or_create(
+            booking=booking, entry_type="cash_commission",
+            defaults={"provider": booking.provider, "amount": -commission,
+                      "note": f"20% commission due for cash job {booking.ref_code}"})
+    else:
+        booking.payment_status = "pending"
+    booking.save(update_fields=["final_amount", "commission_amount", "worker_earning",
+                                "payment_method", "payment_status", "updated_at"])
+
+
+@csrf_exempt
+@require_POST
+def customer_pay_booking(request, ref):
+    """Customer pays online (UPI). Gateway plugs in here later; for now the
+    customer's confirm marks paid and credits worker earning to wallet."""
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    from .models import WalletEntry
+    booking = (Booking.objects.select_related("provider", "service", "locality")
+               .filter(ref_code=ref).first())
+    if booking is None or not booking.customer_phone.endswith(profile.phone):
+        return JsonResponse({"error": "booking not found"}, status=404)
+    if booking.status != "completed" or booking.payment_method != "online":
+        return JsonResponse({"error": "online payment is not pending for this booking"},
+                            status=400)
+    if booking.payment_status == "paid":
+        return JsonResponse(_booking_json(booking))
+    booking.payment_status = "paid"
+    booking.save(update_fields=["payment_status", "updated_at"])
+    WalletEntry.objects.get_or_create(
+        booking=booking, entry_type="online_earning",
+        defaults={"provider": booking.provider, "amount": booking.worker_earning or 0,
+                  "note": f"Online earning for job {booking.ref_code}"})
+    return JsonResponse(_booking_json(booking))
+
+
+@require_GET
+def provider_wallet(request):
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    balance = _wallet_balance(profile)
+    entries = [{"type": e.entry_type, "amount": str(e.amount), "note": e.note,
+                "booking": e.booking.ref_code if e.booking else None,
+                "created_at": e.created_at.isoformat()}
+               for e in profile.wallet_entries.all()[:50]]
+    return JsonResponse({"balance": str(balance),
+                         "commission_percent": COMMISSION_PERCENT,
+                         "due_limit": WALLET_DUE_LIMIT,
+                         "blocked": balance <= -WALLET_DUE_LIMIT,
+                         "entries": entries})

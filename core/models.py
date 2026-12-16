@@ -277,6 +277,13 @@ class Booking(models.Model):
     provider_notes = models.TextField(blank=True)
     final_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True,
                                        help_text="Amount the customer paid (filled at completion)")
+    payment_method = models.CharField(max_length=10, blank=True,
+                                      choices=[("cash", "Cash"), ("online", "Online")])
+    payment_status = models.CharField(max_length=12, default="unpaid",
+                                      choices=[("unpaid", "Unpaid"), ("pending", "Pending"),
+                                               ("paid", "Paid")])
+    commission_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    worker_earning = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     review_token = models.CharField(max_length=32, unique=True, blank=True,
                                     default=_default_review_token)
     is_demo = models.BooleanField(default=False)
@@ -510,3 +517,19 @@ class AICallNote(models.Model):
     def is_overdue(self):
         from django.utils import timezone
         return self.status != self.STATUS_RESOLVED and timezone.now() > self.promised_by
+
+
+class WalletEntry(models.Model):
+    """Worker commission wallet ledger. Positive = NammaWork owes worker,
+    negative = worker owes NammaWork commission (cash jobs)."""
+    provider = models.ForeignKey(ProviderProfile, on_delete=models.CASCADE,
+                                 related_name="wallet_entries")
+    booking = models.ForeignKey(Booking, on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name="wallet_entries")
+    entry_type = models.CharField(max_length=20)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    note = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
