@@ -1,0 +1,25 @@
+{% extends "core/a_base.html" %}
+{% block acontent %}
+<h1>Finance {% if test_mode %}<span class="tag">TEST MODE — no real money</span>{% endif %}</h1>
+<p><a class="btn" href="/api/v1/admin/finance/csv/">⬇ Download CSV</a></p>
+<div class="kpis">
+  <div class="kpi"><div class="n">₹{{ commission_total }}</div><div class="l">Commission (completed jobs)</div></div>
+  <div class="kpi"><div class="n">{{ payouts|length }}</div><div class="l">Payout requests</div></div>
+  <div class="kpi"><div class="n">{{ dues|length }}</div><div class="l">Workers with dues</div></div>
+</div>
+<div class="card"><h3>Payout requests</h3>
+{% for p in payouts %}<p><strong>{{ p.provider.display_name }}</strong> · ₹{{ p.amount }} · {{ p.upi_id }} · {{ p.status }}{% if p.utr %} · UTR {{ p.utr }}{% endif %}
+{% if p.status == "requested" %}
+<form method="post" style="display:inline">{% csrf_token %}<input type="hidden" name="payout_id" value="{{ p.pk }}">
+<input name="utr" placeholder="UTR number" required><button name="action" value="paid">Mark Paid</button>
+<button name="action" value="rejected" formnovalidate>Reject</button></form>{% endif %}</p>
+{% empty %}<p class="muted">No payout requests.</p>{% endfor %}</div>
+<div class="card"><h3>Worker dues</h3>
+{% for d in dues %}<p>{{ d.worker }} — due ₹{{ d.due }}</p>{% empty %}<p class="muted">No dues.</p>{% endfor %}</div>
+<div class="card"><h3>Payments</h3>
+{% for t in payments %}<p>{{ t.order_id }} · {{ t.purpose }} · ₹{{ t.amount }} · {{ t.status }}{% if t.is_test %} · TEST{% endif %}{% if t.booking %} · {{ t.booking.ref_code }}{% endif %}</p>
+{% empty %}<p class="muted">No payments yet.</p>{% endfor %}</div>
+<div class="card"><h3>Refunds</h3>
+{% for t in refunds %}<p>{{ t.order_id }} · ₹{{ t.amount }} · {{ t.note }}</p>{% empty %}<p class="muted">No refunds.</p>{% endfor %}</div>
+<p class="muted small">Ledger corrections are made only as new entries with a reason (API: /api/v1/admin/correction/). Old entries are never edited or deleted.</p>
+{% endblock %}

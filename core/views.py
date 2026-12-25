@@ -437,6 +437,38 @@ def provider_earnings(request):
 # ---------------------------------------------------------------- admin panel
 
 @staff_member_required
+def admin_finance_page(request):
+    from .models import PaymentTransaction, PayoutRequest, WalletEntry
+    from .payments import gateway_is_test
+    if request.method == "POST":
+        payout = PayoutRequest.objects.filter(pk=request.POST.get("payout_id"),
+                                              status="requested").first()
+        if payout:
+            if request.POST.get("action") == "paid" and request.POST.get("utr"):
+                payout.status = "paid"; payout.utr = request.POST["utr"].strip()
+                payout.save(update_fields=["status", "utr", "updated_at"])
+            elif request.POST.get("action") == "rejected":
+                payout.status = "rejected"
+                payout.save(update_fields=["status", "updated_at"])
+                WalletEntry.objects.create(
+                    provider=payout.provider,
+                    entry_type=f"payout_reversal:{payout.pk}", amount=payout.amount,
+                    note="Payout rejected, hold released")
+        return redirect("admin_finance_page")
+    dues = [{"worker": d["provider__display_name"], "due": -d["balance"]}
+            for d in WalletEntry.objects.values("provider__display_name")
+            .annotate(balance=Sum("amount")).filter(balance__lt=0)]
+    return render(request, "core/a_finance.html", {
+        "test_mode": gateway_is_test(),
+        "commission_total": Booking.objects.filter(status="completed").aggregate(
+            t=Sum("commission_amount"))["t"] or 0,
+        "payments": PaymentTransaction.objects.select_related("booking")[:100],
+        "payouts": PayoutRequest.objects.select_related("provider")[:100],
+        "refunds": PaymentTransaction.objects.filter(purpose="refund")[:50],
+        "dues": dues})
+
+
+@staff_member_required
 def admin_dashboard(request):
     providers = ProviderProfile.objects.all()
     bookings = Booking.objects.all()

@@ -291,6 +291,10 @@ class Booking(models.Model):
     payment_status = models.CharField(max_length=12, default="unpaid",
                                       choices=[("unpaid", "Unpaid"), ("pending", "Pending"),
                                                ("paid", "Paid")])
+    commission_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True,
+                                             help_text="Admin commission % saved on this booking")
+    material_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0,
+                                          help_text="Parts/materials paid separately, no commission")
     commission_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     worker_earning = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     review_token = models.CharField(max_length=32, unique=True, blank=True,
@@ -422,7 +426,7 @@ class PlatformSettings(models.Model):
 
     revenue_model = models.CharField(max_length=20, choices=REVENUE_CHOICES, default=REVENUE_LEAD_FEE)
     lead_fee_amount = models.DecimalField(max_digits=8, decimal_places=2, default=49.00)
-    commission_percent = models.DecimalField(max_digits=5, decimal_places=2, default=10.00)
+    commission_percent = models.DecimalField(max_digits=5, decimal_places=2, default=20.00)
     subscription_monthly = models.DecimalField(max_digits=8, decimal_places=2, default=499.00)
     currency = models.CharField(max_length=8, default="INR")
     support_phone = models.CharField(max_length=20, blank=True)
@@ -539,6 +543,50 @@ class WalletEntry(models.Model):
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     note = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class PaymentTransaction(models.Model):
+    """Gateway payment (online job / pay dues / refund). Webhook is the only
+    thing that can mark it paid. gateway_txn_id unique = duplicate-safe."""
+    PURPOSE_CHOICES = [("online_job", "Online job"), ("pay_dues", "Pay dues"),
+                       ("refund", "Refund")]
+    STATUS_CHOICES = [("created", "Created"), ("paid", "Paid"),
+                      ("failed", "Failed"), ("refunded", "Refunded")]
+    purpose = models.CharField(max_length=12, choices=PURPOSE_CHOICES)
+    booking = models.ForeignKey(Booking, on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name="payment_transactions")
+    provider = models.ForeignKey(ProviderProfile, on_delete=models.SET_NULL, null=True,
+                                 blank=True, related_name="payment_transactions")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="created")
+    gateway_txn_id = models.CharField(max_length=80, unique=True, null=True, blank=True)
+    order_id = models.CharField(max_length=80, unique=True)
+    is_test = models.BooleanField(default=True)
+    note = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class PayoutRequest(models.Model):
+    """Worker withdrawal. Amount is held in wallet at request time so it
+    cannot be withdrawn twice. Finance records UTR when paid."""
+    STATUS_CHOICES = [("requested", "Requested"), ("paid", "Paid"),
+                      ("rejected", "Rejected")]
+    provider = models.ForeignKey(ProviderProfile, on_delete=models.CASCADE,
+                                 related_name="payout_requests")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    upi_id = models.CharField(max_length=80)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="requested")
+    utr = models.CharField(max_length=40, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["-created_at"]

@@ -5,7 +5,8 @@ from django.conf import settings
 from django.shortcuts import redirect
 from django.urls import reverse
 
-from core import api, app_views, views as v
+from core import api, app_views, payment_api, views as v
+from core import payments as payment_core
 
 
 def legacy_plumbers(request):
@@ -57,6 +58,7 @@ urlpatterns = [
     path("admin-panel/categories/<int:pk>/", v.admin_category_edit, name="admin_category_edit"),
     path("admin-panel/categories/<int:pk>/delete/", v.admin_category_delete, name="admin_category_delete"),
     path("admin-panel/bookings/", v.admin_bookings, name="admin_bookings"),
+    path("admin-panel/finance/", v.admin_finance_page, name="admin_finance_page"),
     path("admin-panel/reviews/", v.admin_reviews, name="admin_reviews"),
     path("admin-panel/qr/", v.admin_qr_list, name="admin_qr_list"),
     path("admin-panel/qr/new/", v.admin_qr_create, name="admin_qr_create"),
@@ -88,7 +90,15 @@ urlpatterns = [
     path("api/v1/customer/bookings/<str:ref>/rate/", api.customer_rate_booking, name="api_customer_rate"),
     path("api/v1/provider/wallet/", api.provider_wallet, name="api_provider_wallet"),
     path("api/v1/deals/", api.deals, name="api_deals"),
-    path("api/v1/provider/earnings/", api.provider_earnings, name="api_provider_earnings"),
+    path("api/v1/provider/earnings/", payment_api.provider_earnings_detail, name="api_provider_earnings"),
+    path("api/v1/provider/pay-dues/", payment_api.provider_pay_dues, name="api_pay_dues"),
+    path("api/v1/provider/payout/", payment_api.provider_payout_request, name="api_payout"),
+    path("api/v1/payments/webhook/", payment_core.payment_webhook, name="payment_webhook"),
+    path("api/v1/admin/finance/", payment_api.admin_finance, name="admin_finance"),
+    path("api/v1/admin/finance/csv/", payment_api.admin_finance_csv, name="admin_finance_csv"),
+    path("api/v1/admin/payout/<int:pk>/", payment_api.admin_payout_decide, name="admin_payout_decide"),
+    path("api/v1/admin/refund/<str:ref>/", payment_api.admin_refund, name="admin_refund"),
+    path("api/v1/admin/correction/", payment_api.admin_correction, name="admin_correction"),
     path("api/v1/provider/bookings/<str:ref>/request-payment/", api.provider_request_payment, name="api_provider_request_payment"),
     path("api/v1/provider/bookings/<str:ref>/confirm-payment/", api.provider_confirm_payment, name="api_provider_confirm_payment"),
     path("api/v1/provider/register/", api.provider_register, name="api_provider_register"),

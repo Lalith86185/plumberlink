@@ -1,0 +1,262 @@
+"""Pay dues, payouts, earnings detail, admin finance."""
+import csv
+import json
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+
+from django.db import transaction
+from django.db.models import Sum
+from django.http import HttpResponse, JsonResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
+
+from .api import _require_provider
+from .models import Booking, PaymentTransaction, PayoutRequest, WalletEntry
+from .payments import (MIN_PAYOUT, WALLET_DUE_LIMIT, commission_percent,
+                       gateway_is_test, money, wallet_balance, _order_id)
+
+
+def _body(request):
+    try:
+        return json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+@csrf_exempt
+@require_POST
+def provider_pay_dues(request):
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    balance = wallet_balance(profile)
+    if balance >= 0:
+        return JsonResponse({"error": "No dues to pay", "balance": str(balance)}, status=400)
+    amount = money(-balance)
+    txn = PaymentTransaction.objects.filter(
+        provider=profile, purpose="pay_dues", status="created", amount=amount).first()
+    if txn is None:
+        txn = PaymentTransaction.objects.create(
+            purpose="pay_dues", provider=profile, amount=amount,
+            order_id=_order_id("DUES"), is_test=gateway_is_test(),
+            note="TEST payment" if gateway_is_test() else "")
+    qr = (f"upi://pay?pa={'demo@invalid' if txn.is_test else 'nammawork@upi'}"
+          f"&pn=NammaWork{' - TEST' if txn.is_test else ''}&am={amount}&cu=INR&tn={txn.order_id}")
+    return JsonResponse({"order_id": txn.order_id, "amount": str(amount),
+                         "qr_payload": qr, "test_mode": txn.is_test,
+                         "message": "TEST MODE - no real money" if txn.is_test else ""})
+
+
+@csrf_exempt
+@require_POST
+def provider_payout_request(request):
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    data = _body(request)
+    try:
+        amount = money(Decimal(str(data.get("amount", ""))))
+    except (InvalidOperation, ValueError):
+        return JsonResponse({"error": "Enter a valid amount"}, status=400)
+    upi = str(data.get("upi_id") or profile.upi_id or "").strip()
+    if amount < MIN_PAYOUT:
+        return JsonResponse({"error": f"Minimum withdrawal is ₹{MIN_PAYOUT}"}, status=400)
+    if "@" not in upi:
+        return JsonResponse({"error": "Enter your UPI ID for payout"}, status=400)
+    with transaction.atomic():
+        # Lock wallet rows for this worker to prevent double withdrawal.
+        list(WalletEntry.objects.select_for_update().filter(provider=profile)[:1])
+        balance = wallet_balance(profile)
+        if amount > balance:
+            return JsonResponse(
+                {"error": f"Wallet balance is ₹{balance}. Cannot withdraw ₹{amount}."},
+                status=400)
+        payout = PayoutRequest.objects.create(provider=profile, amount=amount, upi_id=upi)
+        WalletEntry.objects.create(
+            provider=profile, entry_type=f"payout_hold:{payout.pk}", amount=-amount,
+            note=f"Payout requested to {upi} (held)")
+    return JsonResponse({"id": payout.pk, "amount": str(amount), "status": "requested",
+                         "wallet_balance": str(wallet_balance(profile))})
+
+
+@require_GET
+def provider_earnings_detail(request):
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    done = Booking.objects.filter(provider=profile, status="completed")
+    now = timezone.now()
+
+    def total(qs):
+        return str(qs.aggregate(t=Sum("worker_earning"))["t"] or 0)
+
+    commission_paid = WalletEntry.objects.filter(
+        provider=profile, entry_type__startswith="dues_paid").aggregate(
+        t=Sum("amount"))["t"] or 0
+    balance = wallet_balance(profile)
+    return JsonResponse({
+        "wallet_balance": str(balance),
+        "due": str(-balance) if balance < 0 else "0",
+        "blocked": balance < -WALLET_DUE_LIMIT,
+        "today": total(done.filter(updated_at__date=now.date())),
+        "last_7_days": total(done.filter(updated_at__gte=now - timedelta(days=7))),
+        "last_30_days": total(done.filter(updated_at__gte=now - timedelta(days=30))),
+        "total": total(done),
+        "completed_jobs": done.count(),
+        "commission_paid": str(commission_paid),
+        "commission_percent": str(commission_percent()),
+        "test_mode": gateway_is_test(),
+        "jobs": [{"ref": b.ref_code, "service": b.service.name if b.service else "",
+                  "amount": str(b.final_amount or 0),
+                  "commission": str(b.commission_amount or 0),
+                  "earning": str(b.worker_earning or 0),
+                  "method": b.payment_method, "date": b.updated_at.date().isoformat()}
+                 for b in done.order_by("-updated_at")[:50]],
+        "payouts": [{"id": p.pk, "amount": str(p.amount), "status": p.status,
+                     "utr": p.utr, "upi_id": p.upi_id,
+                     "date": p.created_at.date().isoformat()}
+                    for p in profile.payout_requests.all()[:50]],
+        "entries": [{"type": e.entry_type, "amount": str(e.amount), "note": e.note,
+                     "booking": e.booking.ref_code if e.booking else None,
+                     "created_at": e.created_at.isoformat()}
+                    for e in profile.wallet_entries.all()[:50]],
+    })
+
+
+def _staff(request):
+    return request.user.is_authenticated and request.user.is_staff
+
+
+@require_GET
+def admin_finance(request):
+    if not _staff(request):
+        return JsonResponse({"error": "staff only"}, status=403)
+    txns = PaymentTransaction.objects.select_related("booking", "provider")[:200]
+    payouts = PayoutRequest.objects.select_related("provider")[:200]
+    dues = (WalletEntry.objects.values("provider_id", "provider__display_name")
+            .annotate(balance=Sum("amount")).filter(balance__lt=0))
+    return JsonResponse({
+        "test_mode": gateway_is_test(),
+        "payments": [{"order_id": t.order_id, "purpose": t.purpose,
+                      "amount": str(t.amount), "status": t.status,
+                      "booking": t.booking.ref_code if t.booking else None,
+                      "worker": t.provider.display_name if t.provider else None,
+                      "test": t.is_test, "date": t.created_at.isoformat()}
+                     for t in txns],
+        "commission_total": str(Booking.objects.filter(status="completed").aggregate(
+            t=Sum("commission_amount"))["t"] or 0),
+        "dues": [{"worker_id": d["provider_id"], "worker": d["provider__display_name"],
+                  "due": str(-d["balance"])} for d in dues],
+        "payouts": [{"id": p.pk, "worker": p.provider.display_name,
+                     "amount": str(p.amount), "status": p.status, "utr": p.utr,
+                     "upi_id": p.upi_id} for p in payouts],
+        "refunds": [{"order_id": t.order_id, "amount": str(t.amount),
+                     "booking": t.booking.ref_code if t.booking else None}
+                    for t in txns if t.purpose == "refund"],
+    })
+
+
+@require_GET
+def admin_finance_csv(request):
+    if not _staff(request):
+        return JsonResponse({"error": "staff only"}, status=403)
+    resp = HttpResponse(content_type="text/csv")
+    resp["Content-Disposition"] = 'attachment; filename="nammawork-finance.csv"'
+    w = csv.writer(resp)
+    w.writerow(["type", "order_id/ref", "worker", "amount", "status", "test", "date"])
+    for t in PaymentTransaction.objects.select_related("provider").all():
+        w.writerow(["payment", t.order_id,
+                    t.provider.display_name if t.provider else "", t.amount,
+                    t.status, t.is_test, t.created_at.isoformat()])
+    for e in WalletEntry.objects.select_related("provider", "booking").all():
+        w.writerow(["ledger:" + e.entry_type,
+                    e.booking.ref_code if e.booking else "",
+                    e.provider.display_name, e.amount, "", "", e.created_at.isoformat()])
+    for p in PayoutRequest.objects.select_related("provider").all():
+        w.writerow(["payout", p.pk, p.provider.display_name, p.amount,
+                    p.status, p.utr, p.created_at.isoformat()])
+    return resp
+
+
+@csrf_exempt
+@require_POST
+def admin_payout_decide(request, pk):
+    if not _staff(request):
+        return JsonResponse({"error": "staff only"}, status=403)
+    data = _body(request)
+    action = str(data.get("action", ""))
+    with transaction.atomic():
+        payout = PayoutRequest.objects.select_for_update().filter(pk=pk).first()
+        if payout is None or payout.status != "requested":
+            return JsonResponse({"error": "payout not pending"}, status=400)
+        if action == "paid":
+            utr = str(data.get("utr", "")).strip()
+            if not utr:
+                return JsonResponse({"error": "UTR number is required"}, status=400)
+            payout.status = "paid"
+            payout.utr = utr
+        elif action == "rejected":
+            payout.status = "rejected"
+            payout.note = str(data.get("reason", ""))[:200]
+            WalletEntry.objects.create(
+                provider=payout.provider, entry_type=f"payout_reversal:{payout.pk}",
+                amount=payout.amount, note="Payout rejected, hold released")
+        else:
+            return JsonResponse({"error": "action must be paid or rejected"}, status=400)
+        payout.save(update_fields=["status", "utr", "note", "updated_at"])
+    return JsonResponse({"id": payout.pk, "status": payout.status, "utr": payout.utr})
+
+
+@csrf_exempt
+@require_POST
+def admin_refund(request, ref):
+    if not _staff(request):
+        return JsonResponse({"error": "staff only"}, status=403)
+    data = _body(request)
+    reason = str(data.get("reason", "")).strip()
+    if not reason:
+        return JsonResponse({"error": "Refund reason is required"}, status=400)
+    with transaction.atomic():
+        b = Booking.objects.select_for_update().filter(ref_code=ref).first()
+        if b is None or b.payment_status != "paid" or b.payment_method != "online":
+            return JsonResponse({"error": "only paid online bookings can be refunded"},
+                                status=400)
+        if PaymentTransaction.objects.filter(booking=b, purpose="refund").exists():
+            return JsonResponse({"error": "already refunded"}, status=400)
+        txn = PaymentTransaction.objects.create(
+            purpose="refund", booking=b, provider=b.provider,
+            amount=b.final_amount or 0, order_id=_order_id("REF"),
+            status="refunded", is_test=gateway_is_test(), note=reason[:200])
+        b.payment_status = "unpaid"
+        b.save(update_fields=["payment_status", "updated_at"])
+        WalletEntry.objects.create(
+            provider=b.provider, booking=b, entry_type="refund_reversal",
+            amount=-(b.worker_earning or 0),
+            note=f"Refund reversal for {b.ref_code}: {reason}"[:200])
+    return JsonResponse({"order_id": txn.order_id, "status": "refunded",
+                         "test_mode": txn.is_test})
+
+
+@csrf_exempt
+@require_POST
+def admin_correction(request):
+    if not _staff(request):
+        return JsonResponse({"error": "staff only"}, status=403)
+    data = _body(request)
+    reason = str(data.get("reason", "")).strip()
+    if not reason:
+        return JsonResponse({"error": "Correction reason is required"}, status=400)
+    try:
+        amount = money(Decimal(str(data.get("amount", ""))))
+    except (InvalidOperation, ValueError):
+        return JsonResponse({"error": "valid amount required"}, status=400)
+    from .models import ProviderProfile
+    profile = ProviderProfile.objects.filter(pk=data.get("provider_id")).first()
+    if profile is None:
+        return JsonResponse({"error": "worker not found"}, status=404)
+    entry = WalletEntry.objects.create(
+        provider=profile, entry_type="correction", amount=amount,
+        note=f"Correction by {request.user.username}: {reason}"[:200])
+    return JsonResponse({"entry_id": entry.pk, "amount": str(amount),
+                         "wallet_balance": str(wallet_balance(profile))})

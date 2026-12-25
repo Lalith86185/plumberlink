@@ -139,6 +139,8 @@ def _booking_json(b):
         "service_charge": str(b.service.base_price) if b.service and b.service.base_price else None,
         "final_amount": str(b.final_amount) if b.final_amount else None,
         "payment_method": b.payment_method, "payment_status": b.payment_status,
+        "commission_percent": str(b.commission_percent) if b.commission_percent else None,
+        "material_amount": str(b.material_amount or 0),
         "commission_amount": str(b.commission_amount) if b.commission_amount else None,
         "worker_earning": str(b.worker_earning) if b.worker_earning else None,
         "created_at": b.created_at.isoformat(),
@@ -951,58 +953,20 @@ def _wallet_balance(profile):
 
 
 def _settle_booking_payment(booking, method):
-    """Hybrid payment: cash -> worker owes 20% commission in wallet.
-    Online -> pending until customer pays, then worker earning credited."""
-    from decimal import Decimal, ROUND_HALF_UP
-    from .models import WalletEntry
-    amount = booking.final_amount or (
-        booking.service.base_price if booking.service and booking.service.base_price
-        else Decimal("0"))
-    amount = Decimal(amount).quantize(Decimal("0.01"))
-    commission = (amount * COMMISSION_PERCENT / 100).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP)
-    booking.final_amount = amount
-    booking.commission_amount = commission
-    booking.worker_earning = amount - commission
-    booking.payment_method = method
+    from .payments import complete_cash, create_online_payment
     if method == "cash":
-        booking.payment_status = "paid"
-        WalletEntry.objects.get_or_create(
-            booking=booking, entry_type="cash_commission",
-            defaults={"provider": booking.provider, "amount": -commission,
-                      "note": f"20% commission due for cash job {booking.ref_code}"})
+        complete_cash(booking)
     else:
-        if booking.payment_status != "paid":
-            booking.payment_status = "pending"
-    booking.save(update_fields=["final_amount", "commission_amount", "worker_earning",
-                                "payment_method", "payment_status", "updated_at"])
+        create_online_payment(booking)
 
 
 @csrf_exempt
 @require_POST
 def customer_pay_booking(request, ref):
-    """Customer pays online (UPI). Gateway plugs in here later; for now the
-    customer's confirm marks paid and credits worker earning to wallet."""
-    profile, err = _require_customer(request)
-    if err:
-        return err
-    from .models import WalletEntry
-    booking = (Booking.objects.select_related("provider", "service", "locality")
-               .filter(ref_code=ref).first())
-    if booking is None or not booking.customer_phone.endswith(profile.phone):
-        return JsonResponse({"error": "booking not found"}, status=404)
-    if booking.status not in ("in_progress", "completed") or booking.payment_method != "online":
-        return JsonResponse({"error": "online payment is not pending for this booking"},
-                            status=400)
-    if booking.payment_status == "paid":
-        return JsonResponse(_booking_json(booking))
-    booking.payment_status = "paid"
-    booking.save(update_fields=["payment_status", "updated_at"])
-    WalletEntry.objects.get_or_create(
-        booking=booking, entry_type="online_earning",
-        defaults={"provider": booking.provider, "amount": booking.worker_earning or 0,
-                  "note": f"Online earning for job {booking.ref_code}"})
-    return JsonResponse(_booking_json(booking))
+    return JsonResponse(
+        {"error": "Online payment is confirmed only by the payment gateway. "
+                  "Please pay using the QR shown on the professional's page."},
+        status=403)
 
 
 @require_GET
@@ -1016,7 +980,7 @@ def provider_wallet(request):
                 "created_at": e.created_at.isoformat()}
                for e in profile.wallet_entries.all()[:50]]
     return JsonResponse({"balance": str(balance),
-                         "commission_percent": COMMISSION_PERCENT,
+                         "commission_percent": str(__import__("core.payments", fromlist=["x"]).commission_percent()),
                          "due_limit": WALLET_DUE_LIMIT,
                          "blocked": balance <= -WALLET_DUE_LIMIT,
                          "entries": entries})
@@ -1052,7 +1016,7 @@ def provider_earnings(request):
         "total": total(done),
         "completed_jobs": done.count(),
         "wallet_balance": str(_wallet_balance(profile)),
-        "commission_percent": COMMISSION_PERCENT,
+        "commission_percent": str(__import__("core.payments", fromlist=["x"]).commission_percent()),
     })
 
 
@@ -1070,32 +1034,22 @@ def provider_request_payment(request, ref):
         return JsonResponse({"error": "booking not found"}, status=404)
     if booking.status != "in_progress":
         return JsonResponse({"error": "start service before requesting payment"}, status=400)
-    _settle_booking_payment(booking, "online")
-    return JsonResponse(_booking_json(booking))
+    from .payments import create_online_payment
+    txn, qr = create_online_payment(booking)
+    d = _booking_json(booking)
+    d.update({"qr_payload": qr, "order_id": txn.order_id,
+              "amount": str(txn.amount), "test_mode": txn.is_test,
+              "message": "TEST MODE - no real money" if txn.is_test else ""})
+    return JsonResponse(d)
 
 
 @csrf_exempt
 @require_POST
 def provider_confirm_payment(request, ref):
-    """Worker confirms customer scanned QR and paid online. Only after this
-    can worker click Completed."""
-    profile, err = _require_provider(request)
-    if err:
-        return err
-    from .models import WalletEntry
-    booking = (Booking.objects.select_related("provider", "service", "locality")
-               .filter(ref_code=ref, provider=profile).first())
-    if booking is None:
-        return JsonResponse({"error": "booking not found"}, status=404)
-    if booking.payment_method != "online" or booking.payment_status != "pending":
-        return JsonResponse({"error": "online payment is not pending"}, status=400)
-    booking.payment_status = "paid"
-    booking.save(update_fields=["payment_status", "updated_at"])
-    WalletEntry.objects.get_or_create(
-        booking=booking, entry_type="online_earning",
-        defaults={"provider": booking.provider, "amount": booking.worker_earning or 0,
-                  "note": f"Online earning for job {booking.ref_code}"})
-    return JsonResponse(_booking_json(booking))
+    return JsonResponse(
+        {"error": "Payment can be confirmed only by the payment gateway. "
+                  "This page updates automatically when the customer pays."},
+        status=403)
 
 
 @csrf_exempt
