@@ -19,6 +19,15 @@ def _csv(name: str, default: str = "") -> list[str]:
     return [v.strip() for v in os.environ.get(name, default).split(",") if v.strip()]
 
 
+def load_dotenv_local():
+    import pathlib
+    env = pathlib.Path(__file__).resolve().parent.parent / ".env"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+load_dotenv_local()
 SECRET_KEY = os.environ.get("PLUMBERLINK_SECRET_KEY", "dev-only-insecure-key-change-in-production")
 DEBUG = os.environ.get("PLUMBERLINK_DEBUG", "1") == "1"
 

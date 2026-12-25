@@ -6,7 +6,7 @@ from django.shortcuts import redirect
 from django.urls import reverse
 
 from core import api, app_views, payment_api, views as v
-from core import payments as payment_core
+from core import payments as payment_core, razorpay_api
 
 
 def legacy_plumbers(request):
@@ -94,6 +94,8 @@ urlpatterns = [
     path("api/v1/provider/bookings/<str:ref>/simulate-test-payment/", payment_api.provider_simulate_test_payment, name="simulate_test_payment"),
     path("api/v1/provider/pay-dues/", payment_api.provider_pay_dues, name="api_pay_dues"),
     path("api/v1/provider/payout/", payment_api.provider_payout_request, name="api_payout"),
+    path("api/v1/provider/bookings/<str:ref>/create-order/", razorpay_api.create_order, name="razorpay_create_order"),
+    path("api/v1/payments/verify/", razorpay_api.verify_payment, name="razorpay_verify"),
     path("api/v1/payments/webhook/", payment_core.payment_webhook, name="payment_webhook"),
     path("api/v1/admin/finance/", payment_api.admin_finance, name="admin_finance"),
     path("api/v1/admin/finance/csv/", payment_api.admin_finance_csv, name="admin_finance_csv"),

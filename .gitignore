@@ -9,3 +9,4 @@ logs/
 *.log
 PUBLIC_URL.txt
 tunnel.log
+.env
