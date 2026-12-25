@@ -91,6 +91,7 @@ urlpatterns = [
     path("api/v1/provider/wallet/", api.provider_wallet, name="api_provider_wallet"),
     path("api/v1/deals/", api.deals, name="api_deals"),
     path("api/v1/provider/earnings/", payment_api.provider_earnings_detail, name="api_provider_earnings"),
+    path("api/v1/provider/bookings/<str:ref>/simulate-test-payment/", payment_api.provider_simulate_test_payment, name="simulate_test_payment"),
     path("api/v1/provider/pay-dues/", payment_api.provider_pay_dues, name="api_pay_dues"),
     path("api/v1/provider/payout/", payment_api.provider_payout_request, name="api_payout"),
     path("api/v1/payments/webhook/", payment_core.payment_webhook, name="payment_webhook"),

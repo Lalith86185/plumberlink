@@ -260,3 +260,32 @@ def admin_correction(request):
         note=f"Correction by {request.user.username}: {reason}"[:200])
     return JsonResponse({"entry_id": entry.pk, "amount": str(amount),
                          "wallet_balance": str(wallet_balance(profile))})
+
+
+@csrf_exempt
+@require_POST
+def provider_simulate_test_payment(request, ref):
+    """TEST MODE ONLY: simulate gateway webhook so the flow can be tested
+    without real keys. Disabled automatically when real gateway key is set.
+    Goes through the same signed webhook path as a real gateway."""
+    from .payments import gateway_is_test as _is_test, sign_webhook, payment_webhook
+    if not _is_test():
+        return JsonResponse({"error": "Test simulation is disabled in live mode"},
+                            status=403)
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    txn = (PaymentTransaction.objects.filter(
+        booking__ref_code=ref, booking__provider=profile,
+        purpose="online_job", status="created").first())
+    if txn is None:
+        return JsonResponse({"error": "No pending online payment for this job. "
+                                      "Tap Request Online Payment first."}, status=400)
+    body = json.dumps({"order_id": txn.order_id,
+                       "gateway_txn_id": f"test-{txn.order_id}",
+                       "status": "paid", "amount": str(txn.amount)}).encode()
+    from django.test import RequestFactory
+    req = RequestFactory().post("/api/v1/payments/webhook/", data=body,
+                                content_type="application/json",
+                                HTTP_X_SIGNATURE=sign_webhook(body))
+    return payment_webhook(req)
