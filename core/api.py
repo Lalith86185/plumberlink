@@ -107,6 +107,18 @@ def _provider_me_json(p):
     return d
 
 
+def _service_json(s):
+    """Problem/deal card fields (Claude Step-3 improvement, 2026-12-25)."""
+    return {"slug": s.slug, "name": s.name, "category": s.category.slug,
+            "price": str(s.base_price) if s.base_price else None,
+            "photo": s.photo.url if s.photo else "",
+            "is_deal": s.is_deal, "badge": s.badge,
+            "old_price": str(s.old_price) if s.old_price else None,
+            "duration": s.duration,
+            "included": s.included.splitlines() if s.included else [],
+            "excluded": s.excluded.splitlines() if s.excluded else []}
+
+
 def _booking_json(b):
     return {
         "ref_code": b.ref_code,
@@ -145,8 +157,7 @@ def categories(request):
           .prefetch_related("services").order_by("sort_order", "name"))
     data = [{
         "slug": c.slug, "name": c.name, "icon": c.icon, "tagline": c.tagline,
-        "services": [{"slug": s.slug, "name": s.name}
-                     for s in c.services.all() if s.active],
+        "services": [_service_json(s) for s in c.services.all() if s.active],
     } for c in qs]
     resp = JsonResponse({"results": data})
     resp["Cache-Control"] = "public, max-age=300"
@@ -1009,6 +1020,40 @@ def provider_wallet(request):
                          "due_limit": WALLET_DUE_LIMIT,
                          "blocked": balance <= -WALLET_DUE_LIMIT,
                          "entries": entries})
+
+
+@require_GET
+def deals(request):
+    """Value-deal cards for customer home (Claude Step-3 improvement)."""
+    qs = (Service.objects.filter(active=True, is_deal=True)
+          .select_related("category").order_by("sort_order", "name"))
+    return _paginate(request, qs, _service_json)
+
+
+@require_GET
+def provider_earnings(request):
+    """Earnings summary: today / 7d / 30d / total (Claude Step-3 improvement)."""
+    from datetime import timedelta
+    from django.db.models import Sum
+    from django.utils import timezone
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    done = Booking.objects.filter(provider=profile, status="completed")
+    now = timezone.now()
+
+    def total(qs):
+        return str(qs.aggregate(t=Sum("worker_earning"))["t"] or 0)
+
+    return JsonResponse({
+        "today": total(done.filter(updated_at__date=now.date())),
+        "last_7_days": total(done.filter(updated_at__gte=now - timedelta(days=7))),
+        "last_30_days": total(done.filter(updated_at__gte=now - timedelta(days=30))),
+        "total": total(done),
+        "completed_jobs": done.count(),
+        "wallet_balance": str(_wallet_balance(profile)),
+        "commission_percent": COMMISSION_PERCENT,
+    })
 
 
 @csrf_exempt

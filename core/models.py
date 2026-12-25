@@ -84,6 +84,15 @@ class Service(models.Model):
     # Service (labour) charge only, Urban Company Bangalore starting price.
     # New installation items/materials are provided by the customer.
     base_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    # Deal/problem-card fields (from Claude Step-3 review, 2026-12-25)
+    photo = models.FileField(upload_to="services/", blank=True)
+    is_deal = models.BooleanField(default=False)
+    badge = models.CharField(max_length=30, blank=True)
+    old_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                    help_text="Only a price really charged before")
+    duration = models.CharField(max_length=30, blank=True)
+    included = models.TextField(blank=True, help_text="One point per line")
+    excluded = models.TextField(blank=True, help_text="One point per line")
     active = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
 

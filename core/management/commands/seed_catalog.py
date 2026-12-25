@@ -92,6 +92,20 @@ PRICES = {
 }
 
 
+# Value-deal cards (Claude Step-3 improvement, 2026-12-25)
+DEALS = {
+    "Tap repair": {"badge": "Value deal", "duration": "30 mins",
+                   "included": "Tap repair labour\nLeak check", "excluded": "New tap cost"},
+    "Switch/socket repair": {"badge": "Value deal", "duration": "30 mins",
+                             "included": "Switch/socket repair labour", "excluded": "New switch board cost"},
+    "AC service": {"badge": "Value deal", "duration": "1 hr",
+                   "included": "Foam-jet cleaning\nFilter wash", "excluded": "Gas refill\nSpare parts"},
+    "CCTV installation": {"badge": "Value deal", "duration": "2 hrs",
+                          "included": "Camera fitting labour\nDVR setup", "excluded": "Camera and cable cost"},
+    "Door repair": {"badge": "Value deal", "duration": "45 mins",
+                    "included": "Door repair labour", "excluded": "New lock/hinge cost"},
+}
+
 class Command(BaseCommand):
     help = "Seed localities + service catalog (idempotent)"
 
@@ -112,6 +126,8 @@ class Command(BaseCommand):
                     category=cat, name=sname,
                     defaults={"short_description": sdesc, "active": True,
                               "base_price": PRICES.get(sname),
+                              "is_deal": sname in DEALS,
+                              **DEALS.get(sname, {}),
                               "sort_order": i + 1},
                 )
         self.stdout.write(self.style.SUCCESS(
