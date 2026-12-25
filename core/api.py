@@ -134,8 +134,8 @@ def _booking_json(b):
         "notes": b.notes,
         "latitude": b.latitude,
         "longitude": b.longitude,
-        "worker_latitude": b.provider.latitude if b.status in ("accepted","on_the_way","in_progress") else None,
-        "worker_longitude": b.provider.longitude if b.status in ("accepted","on_the_way","in_progress") else None,
+        "worker_latitude": b.provider.latitude if b.status in ("requested","accepted","on_the_way","in_progress") else None,
+        "worker_longitude": b.provider.longitude if b.status in ("requested","accepted","on_the_way","in_progress") else None,
         "worker_location_updated_at": b.provider.location_updated_at.isoformat() if b.provider.location_updated_at else None,
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
