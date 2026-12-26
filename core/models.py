@@ -590,3 +590,17 @@ class PayoutRequest(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class Notification(models.Model):
+    """In-app notification for customer (by phone) or worker (provider)."""
+    audience = models.CharField(max_length=10, choices=[("customer","Customer"),("worker","Worker")], db_index=True)
+    phone = models.CharField(max_length=20, blank=True, db_index=True)
+    provider = models.ForeignKey(ProviderProfile, null=True, blank=True, on_delete=models.CASCADE, related_name="notifications")
+    title = models.CharField(max_length=160)
+    body = models.CharField(max_length=300, blank=True)
+    booking_ref = models.CharField(max_length=30, blank=True)
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        ordering = ["-created_at"]

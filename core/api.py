@@ -24,7 +24,7 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import (AICallNote, Booking, CustomerProfile, Locality, ProviderProfile, Service,
+from .models import (Notification, AICallNote, Booking, CustomerProfile, Locality, ProviderProfile, Service,
                      ServiceCategory)
 
 MAX_PAGE_SIZE = 50
@@ -251,6 +251,8 @@ def booking_create(request):
         notes=str(data.get("notes", ""))[:1000],
         customer=request.user if request.user.is_authenticated else None,
     )
+    _notify("worker", "🆕 New job request", f"{booking.service.name if booking.service else 'Service'} · {name} · {booking.ref_code}", provider=provider, booking_ref=booking.ref_code)
+    _notify("customer", "✅ Booking placed", f"{booking.ref_code} · Professional will accept soon", phone=phone, booking_ref=booking.ref_code)
     return JsonResponse(_booking_json(booking), status=201)
 
 
@@ -547,6 +549,9 @@ def provider_booking_status(request, ref):
             status=403)
     booking.status = new_status
     booking.save(update_fields=["status", "updated_at"])
+    _labels={"accepted":"✅ Professional accepted your job","on_the_way":"🛵 Professional is on the way","in_progress":"🔧 Service started","completed":"🎉 Job completed","rejected":"❌ Professional cannot take this job","cancelled":"Booking cancelled"}
+    if new_status in _labels:
+        _notify("customer", _labels[new_status], booking.ref_code, phone=booking.customer_phone, booking_ref=booking.ref_code)
     if new_status == "completed":
         method = str(data.get("payment_method", "cash")).strip()
         if method not in ("cash", "online"):
@@ -1080,3 +1085,49 @@ def customer_rate_booking(request, ref):
         defaults={"provider": booking.provider, "customer_name": booking.customer_name,
                   "rating": rating, "comment": str(data.get("comment", ""))[:500]})
     return JsonResponse({"status": "rated", "rating": rating})
+
+
+def _notify(audience, title, body="", phone="", provider=None, booking_ref=""):
+    try:
+        Notification.objects.create(audience=audience, title=title, body=body,
+            phone=re.sub(r"\D","",phone or "")[-10:], provider=provider, booking_ref=booking_ref)
+    except Exception:
+        pass
+
+def _notif_json(n):
+    return {"id": n.id, "title": n.title, "body": n.body, "booking_ref": n.booking_ref,
+            "is_read": n.is_read, "created_at": n.created_at.isoformat()}
+
+@require_GET
+def customer_notifications(request):
+    phone = re.sub(r"\D","",request.GET.get("phone",""))[-10:]
+    if len(phone) != 10:
+        return JsonResponse({"error":"phone required"}, status=400)
+    qs = Notification.objects.filter(audience="customer", phone=phone)[:50]
+    return JsonResponse({"results":[_notif_json(n) for n in qs],
+                         "unread": Notification.objects.filter(audience="customer",phone=phone,is_read=False).count()})
+
+@csrf_exempt
+@require_POST
+def customer_notifications_read(request):
+    try: data=json.loads(request.body or "{}")
+    except Exception: data={}
+    phone=re.sub(r"\D","",str(data.get("phone","")))[-10:]
+    Notification.objects.filter(audience="customer",phone=phone,is_read=False).update(is_read=True)
+    return JsonResponse({"ok":True})
+
+@require_GET
+def provider_notifications(request):
+    profile, err = _require_provider(request)
+    if err: return err
+    qs = Notification.objects.filter(audience="worker", provider=profile)[:50]
+    return JsonResponse({"results":[_notif_json(n) for n in qs],
+                         "unread": Notification.objects.filter(audience="worker",provider=profile,is_read=False).count()})
+
+@csrf_exempt
+@require_POST
+def provider_notifications_read(request):
+    profile, err = _require_provider(request)
+    if err: return err
+    Notification.objects.filter(audience="worker",provider=profile,is_read=False).update(is_read=True)
+    return JsonResponse({"ok":True})
