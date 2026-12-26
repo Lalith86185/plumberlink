@@ -1242,3 +1242,37 @@ def provider_kyc_status(request):
         "bank_verified": profile.bank_verified,
         "bank_account_last4": profile.bank_account_last4,
         "bank_ifsc": profile.bank_ifsc})
+
+@csrf_exempt
+@require_POST
+def kyc_verify_documents(request):
+    """Registration document checks before account creation:
+    PAN format, bank IFSC live lookup (bank/branch), account format.
+    Full DigiLocker/PAN-name/penny-drop verification needs KYC aggregator key."""
+    import urllib.request, urllib.error
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    pan = re.sub(r"[^A-Za-z0-9]", "", str(data.get("pan", ""))).upper()
+    if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
+        return JsonResponse({"ok": False, "error": "PAN number is not valid"}, status=400)
+    acct = re.sub(r"\D", "", str(data.get("bank_account_number", "")))
+    if len(acct) < 9:
+        return JsonResponse({"ok": False, "error": "Bank account number is not valid"}, status=400)
+    ifsc = re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", ""))).upper()
+    if not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", ifsc):
+        return JsonResponse({"ok": False, "error": "IFSC code is not valid"}, status=400)
+    bank = branch = ""
+    try:
+        req = urllib.request.Request(f"https://ifsc.razorpay.com/{ifsc}",
+                                     headers={"User-Agent": "NammaWork"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            info = json.loads(r.read().decode())
+        bank, branch = info.get("BANK", ""), info.get("BRANCH", "")
+    except urllib.error.HTTPError:
+        return JsonResponse({"ok": False, "error": "IFSC code not found. Check IFSC."}, status=400)
+    except Exception:
+        pass  # network issue: format already valid, do not block registration
+    return JsonResponse({"ok": True, "pan_valid": True, "bank": bank,
+                         "branch": branch, "ifsc": ifsc})

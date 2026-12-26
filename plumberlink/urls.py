@@ -120,6 +120,7 @@ urlpatterns = [
     path("api/v1/provider/notifications/", api.provider_notifications, name="api_provider_notifications"),
     path("api/v1/provider/notifications/read/", api.provider_notifications_read, name="api_provider_notifications_read"),
     path("api/v1/otp/msg91-login/", api.msg91_otp_login, name="api_msg91_otp_login"),
+    path("api/v1/kyc/verify-documents/", api.kyc_verify_documents, name="api_kyc_verify_documents"),
     path("api/v1/provider/kyc/submit/", api.provider_kyc_submit, name="api_provider_kyc_submit"),
     path("api/v1/provider/kyc/status/", api.provider_kyc_status, name="api_provider_kyc_status"),
     path("api/v1/admin/stats/", api.admin_stats, name="api_admin_stats"),
