@@ -43,6 +43,38 @@ check("provider search only electricians",
 pro = ProviderProfile.objects.filter(is_approved=True, is_available=True).first()
 check("seeded approved pro exists", pro is not None)
 
+# Nearest-worker rule: location OFF = hidden from customer, cannot go online/book
+from django.utils import timezone as _tz
+pro.latitude = pro.longitude = None
+pro.location_updated_at = None
+pro.save(update_fields=["latitude", "longitude", "location_updated_at"])
+r = c.get("/api/v1/providers/?page_size=50")
+check("location-off worker hidden from customer",
+      all(p["id"] != pro.id for p in r.json()["results"]))
+r = c.post("/api/v1/bookings/", data=json.dumps({
+    "customer_name": "API Test", "customer_phone": "9000011111",
+    "provider_id": pro.id,
+}), content_type="application/json")
+check("location-off worker cannot be booked", r.status_code == 404)
+c.force_login(pro.user)
+r = c.post("/api/v1/provider/availability/", data=json.dumps({"online": True}),
+           content_type="application/json")
+check("cannot go online with location off", r.status_code == 403)
+c.logout()
+# Turn location ON near Yelahanka -> visible, distance returned, nearest first
+pro.latitude, pro.longitude = 13.1005, 77.5963
+pro.location_updated_at = _tz.now()
+pro.is_available = True
+pro.save(update_fields=["latitude", "longitude", "location_updated_at",
+                        "is_available"])
+r = c.get("/api/v1/providers/?lat=13.1007&lng=77.5963&page_size=50")
+_rows = r.json()["results"]
+check("location-on worker visible to customer",
+      any(p["id"] == pro.id for p in _rows))
+check("nearest worker first with km",
+      bool(_rows) and _rows[0]["distance_km"] is not None
+      and _rows == sorted(_rows, key=lambda p: p["distance_km"]))
+
 r = c.post("/api/v1/bookings/", data=json.dumps({
     "customer_name": "API Test", "customer_phone": "9000011111",
     "provider_id": pro.id, "preferred_time": "Morning",

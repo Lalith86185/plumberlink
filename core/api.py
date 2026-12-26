@@ -55,13 +55,49 @@ def _page_params(request):
 
 def _paginate(request, qs, serialize):
     page, size = _page_params(request)
-    total = qs.count()
+    total = qs.count() if hasattr(qs, "count") and not isinstance(qs, list) else len(qs)
     start = (page - 1) * size
     items = [serialize(obj) for obj in qs[start:start + size]]
     return JsonResponse({
         "page": page, "page_size": size, "total": total,
         "has_next": start + size < total, "results": items,
     })
+
+
+LOCATION_LIVE_MINUTES = 10
+
+
+def _location_is_live(profile):
+    """Worker location is ON only when live GPS was shared recently."""
+    from django.utils import timezone
+    if profile.latitude is None or profile.longitude is None:
+        return False
+    if not profile.location_updated_at:
+        return False
+    age = timezone.now() - profile.location_updated_at
+    return age.total_seconds() <= LOCATION_LIVE_MINUTES * 60
+
+
+def _live_location_q():
+    from datetime import timedelta
+    from django.utils import timezone
+    cutoff = timezone.now() - timedelta(minutes=LOCATION_LIVE_MINUTES)
+    return {
+        "latitude__isnull": False,
+        "longitude__isnull": False,
+        "location_updated_at__gte": cutoff,
+    }
+
+
+def _distance_km(lat1, lng1, lat2, lng2):
+    import math
+    r = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = (math.sin(dlat / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2))
+         * math.sin(dlng / 2) ** 2)
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _provider_json(p):
@@ -79,7 +115,8 @@ def _provider_json(p):
         "is_demo": p.is_demo,
         "live_lat": round(p.latitude, 2) if p.latitude is not None else None,
         "live_lng": round(p.longitude, 2) if p.longitude is not None else None,
-        "location_live": bool(p.location_updated_at),
+        "location_live": _location_is_live(p),
+        "distance_km": getattr(p, "_distance_km", None),
         "categories": [c.slug for c in p.categories],
         "areas": [a.slug for a in p.areas.all()],
         "services": [
@@ -180,11 +217,16 @@ def localities(request):
 
 @require_GET
 def providers(request):
-    """Customer search. Only approved + available professionals are public."""
+    """Customer search: nearest worker first.
+
+    Only approved + online + location-ON (live GPS shared in the last
+    10 minutes) professionals are shown. Worker location OFF = customer
+    does not get that worker.
+    """
     qs = (ProviderProfile.objects.filter(is_approved=True, is_available=True,
-                                         is_suspended=False)
-          .prefetch_related("areas", "offered_services__service__category")
-          .order_by("-is_featured", "-rating_avg", "display_name"))
+                                         is_suspended=False,
+                                         **_live_location_q())
+          .prefetch_related("areas", "offered_services__service__category"))
     category = request.GET.get("category", "").strip()
     locality = request.GET.get("locality", "").strip()
     q = request.GET.get("q", "").strip()
@@ -195,13 +237,28 @@ def providers(request):
     if q:
         qs = qs.filter(Q(display_name__icontains=q) | Q(business_name__icontains=q)
                        | Q(offered_services__service__name__icontains=q))
-    return _paginate(request, qs.distinct(), _provider_json)
+    qs = qs.distinct()
+    try:
+        cust_lat = float(request.GET.get("lat"))
+        cust_lng = float(request.GET.get("lng"))
+    except (TypeError, ValueError):
+        cust_lat = cust_lng = None
+    if cust_lat is not None and cust_lng is not None:
+        workers = list(qs)
+        for w in workers:
+            w._distance_km = round(
+                _distance_km(cust_lat, cust_lng, w.latitude, w.longitude), 1)
+        workers.sort(key=lambda w: w._distance_km)
+        return _paginate(request, workers, _provider_json)
+    return _paginate(request, qs.order_by("-is_featured", "-rating_avg",
+                                          "display_name"), _provider_json)
 
 
 @require_GET
 def provider_detail(request, pk):
     p = (ProviderProfile.objects.filter(pk=pk, is_approved=True, is_available=True,
-                                        is_suspended=False)
+                                        is_suspended=False,
+                                        **_live_location_q())
          .prefetch_related("areas", "offered_services__service__category").first())
     if p is None:
         return JsonResponse({"error": "professional not found"}, status=404)
@@ -232,9 +289,11 @@ def booking_create(request):
             status=403)
     provider = ProviderProfile.objects.filter(
         pk=provider_id, is_approved=True, is_available=True,
-        is_suspended=False).first()
+        is_suspended=False, **_live_location_q()).first()
     if provider is None:
-        return JsonResponse({"error": "professional not available"}, status=404)
+        return JsonResponse(
+            {"error": "professional not available — worker must be online "
+                      "with location ON"}, status=404)
 
     service = None
     if data.get("service_slug"):
@@ -498,6 +557,13 @@ def provider_availability(request):
         profile.save(update_fields=["is_available"])
         return JsonResponse({"error": "Commission due is more than ₹100. Pay dues to go online.",
                              "online": False, "status": "offline"}, status=403)
+    if want_online and not _location_is_live(profile):
+        profile.is_available = False
+        profile.save(update_fields=["is_available"])
+        return JsonResponse(
+            {"error": "Turn ON location first. Customers get nearest worker "
+                      "only when your location is ON.",
+             "online": False, "status": "offline"}, status=403)
     profile.is_available = want_online
     profile.save(update_fields=["is_available"])
     return JsonResponse({"online": profile.is_available,

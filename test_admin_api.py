@@ -183,8 +183,12 @@ check("verify bank auto reference",
 
 # --- suspend / reactivate + customer visibility ---
 worker.refresh_from_db()
+from django.utils import timezone as _tz2
 worker.is_available = True
-worker.save(update_fields=["is_available"])
+worker.latitude, worker.longitude = 13.1005, 77.5963
+worker.location_updated_at = _tz2.now()
+worker.save(update_fields=["is_available", "latitude", "longitude",
+                           "location_updated_at"])
 r = c.get("/api/v1/providers/?q=Admin%20Test%20Worker")
 check("approved worker visible to customers",
       any(p["id"] == worker.id for p in r.json()["results"]))
