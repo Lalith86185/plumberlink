@@ -11,6 +11,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from .admin_api import staff_user
 from .api import _require_provider
 from .models import Booking, PaymentTransaction, PayoutRequest, WalletEntry
 from .payments import (MIN_PAYOUT, WALLET_DUE_LIMIT, commission_percent,
@@ -125,7 +126,7 @@ def provider_earnings_detail(request):
 
 
 def _staff(request):
-    return request.user.is_authenticated and request.user.is_staff
+    return staff_user(request) is not None
 
 
 @require_GET
@@ -257,7 +258,7 @@ def admin_correction(request):
         return JsonResponse({"error": "worker not found"}, status=404)
     entry = WalletEntry.objects.create(
         provider=profile, entry_type="correction", amount=amount,
-        note=f"Correction by {request.user.username}: {reason}"[:200])
+        note=f"Correction by {staff_user(request).username}: {reason}"[:200])
     return JsonResponse({"entry_id": entry.pk, "amount": str(amount),
                          "wallet_balance": str(wallet_balance(profile))})
 

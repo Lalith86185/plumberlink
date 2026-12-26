@@ -5,7 +5,7 @@ from django.conf import settings
 from django.shortcuts import redirect
 from django.urls import reverse
 
-from core import api, app_views, payment_api, views as v
+from core import admin_api, api, app_views, payment_api, views as v
 from core import payments as payment_core, razorpay_api
 
 
@@ -124,6 +124,18 @@ urlpatterns = [
     path("api/v1/provider/kyc/submit/", api.provider_kyc_submit, name="api_provider_kyc_submit"),
     path("api/v1/provider/kyc/status/", api.provider_kyc_status, name="api_provider_kyc_status"),
     path("api/v1/admin/stats/", api.admin_stats, name="api_admin_stats"),
+    # Separate admin website (nammaworkadmin.liveblog365.com)
+    path("api/v1/admin/login/", admin_api.admin_login, name="api_admin_login"),
+    path("api/v1/admin/me/", admin_api.admin_me, name="api_admin_me"),
+    path("api/v1/admin/dashboard/", admin_api.admin_dashboard, name="api_admin_dashboard"),
+    path("api/v1/admin/workers/", admin_api.admin_workers, name="api_admin_workers"),
+    path("api/v1/admin/workers/<int:pk>/action/", admin_api.admin_worker_action, name="api_admin_worker_action"),
+    path("api/v1/admin/bookings/", admin_api.admin_bookings, name="api_admin_bookings"),
+    path("api/v1/admin/customers/", admin_api.admin_customers, name="api_admin_customers"),
+    path("api/v1/admin/support/", admin_api.admin_support, name="api_admin_support"),
+    path("api/v1/admin/support/<int:pk>/action/", admin_api.admin_support_action, name="api_admin_support_action"),
+    path("api/v1/admin/settings/", admin_api.admin_settings, name="api_admin_settings"),
+    path("api/v1/admin/categories/<int:pk>/toggle/", admin_api.admin_category_toggle, name="api_admin_category_toggle"),
     path("api/v1/ai-call/", api.ai_call_create, name="api_ai_call"),
     path("api/v1/admin/ai-calls/", api.admin_ai_calls, name="api_admin_ai_calls"),
     path("admin-panel/ai-calls/", v.admin_ai_calls, name="admin_ai_calls"),
