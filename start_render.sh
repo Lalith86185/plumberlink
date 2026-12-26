@@ -15,6 +15,7 @@ if ! timeout 45 python manage.py migrate --noinput; then
   python manage.py seed_catalog || true
   python manage.py seed_demo || true
 fi
+python manage.py ensure_admin || true
 python manage.py seed_catalog || true
 python manage.py regen_qr || true
 exec gunicorn plumberlink.wsgi:application --bind "0.0.0.0:${PORT:-8000}" --workers 2
