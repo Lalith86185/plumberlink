@@ -545,7 +545,7 @@ def provider_booking_status(request, ref):
             status=403)
     if new_status == "accepted" and _wallet_balance(profile) <= -WALLET_DUE_LIMIT:
         return JsonResponse(
-            {"error": "Commission due is more than ₹500. Please pay commission to accept new jobs."},
+            {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
             status=403)
     booking.status = new_status
     booking.save(update_fields=["status", "updated_at"])
@@ -950,7 +950,7 @@ def customer_bookings(request):
 
 
 COMMISSION_PERCENT = 20
-WALLET_DUE_LIMIT = 500
+WALLET_DUE_LIMIT = 100
 
 
 def _wallet_balance(profile):

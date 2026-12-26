@@ -120,3 +120,38 @@ def verify_payment(request):
         txn.save(update_fields=["status", "gateway_txn_id", "updated_at"])
         _apply_paid_txn(txn)
     return JsonResponse({"ok": True, "status": "paid", "test_mode": txn.is_test})
+
+@csrf_exempt
+@require_POST
+def create_dues_order(request):
+    """Worker pays commission dues via Razorpay. Minimum dues ₹100 to pay."""
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    from .payments import wallet_balance, _order_id, gateway_is_test
+    balance = wallet_balance(profile)
+    if balance >= 0:
+        return JsonResponse({"error": "No dues to pay"}, status=400)
+    amount = money(-balance)
+    if amount < 100:
+        return JsonResponse({"error": f"Dues are ₹{amount}. Pay when dues reach ₹100 minimum."}, status=400)
+    if not configured():
+        return JsonResponse({"error": "Razorpay keys not configured on server yet"}, status=503)
+    txn = PaymentTransaction.objects.filter(
+        provider=profile, purpose="pay_dues", status="created", amount=amount).first()
+    if txn is None:
+        txn = PaymentTransaction.objects.create(
+            purpose="pay_dues", provider=profile, amount=amount,
+            order_id=_order_id("DUES"), is_test=gateway_is_test())
+    try:
+        order = create_razorpay_order(txn.amount, txn.order_id)
+    except urllib.error.HTTPError as e:
+        return JsonResponse({"error": "Razorpay order failed",
+                             "detail": e.read().decode()[:300]}, status=500)
+    txn.note = f"razorpay_order:{order['id']}"
+    txn.is_test = key_id().startswith("rzp_test_")
+    txn.save(update_fields=["note", "is_test", "updated_at"])
+    return JsonResponse({"key_id": key_id(), "order_id": order["id"],
+        "amount": order["amount"], "currency": order["currency"],
+        "test_mode": txn.is_test, "name": "NammaWork",
+        "description": "Commission dues payment"})

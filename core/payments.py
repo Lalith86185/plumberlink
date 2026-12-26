@@ -28,7 +28,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .models import Booking, PaymentTransaction, PayoutRequest, PlatformSettings, WalletEntry
 
-WALLET_DUE_LIMIT = Decimal("500")
+WALLET_DUE_LIMIT = Decimal("100")
 MIN_PAYOUT = Decimal("100")
 TEST_WEBHOOK_SECRET = "nammawork-test-webhook-secret"
 

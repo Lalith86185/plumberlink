@@ -95,6 +95,7 @@ urlpatterns = [
     path("api/v1/provider/pay-dues/", payment_api.provider_pay_dues, name="api_pay_dues"),
     path("api/v1/provider/payout/", payment_api.provider_payout_request, name="api_payout"),
     path("api/v1/provider/bookings/<str:ref>/create-order/", razorpay_api.create_order, name="razorpay_create_order"),
+    path("api/v1/provider/pay-dues/razorpay/", razorpay_api.create_dues_order, name="razorpay_dues_order"),
     path("api/v1/payments/verify/", razorpay_api.verify_payment, name="razorpay_verify"),
     path("api/v1/payments/webhook/", payment_core.payment_webhook, name="payment_webhook"),
     path("api/v1/admin/finance/", payment_api.admin_finance, name="admin_finance"),
