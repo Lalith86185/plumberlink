@@ -14,6 +14,17 @@
 </div>
 
 <div class="card">
+  <h3>Quick actions</h3>
+  <p>
+    <a class="btn" href="{% url 'admin_providers' %}?tab=pending">✅ Approve workers / KYC ({{ pending }} pending, {{ kyc_pending }} KYC incomplete)</a>
+    <a class="btn" href="{% url 'admin_bookings' %}">📦 Bookings</a>
+    <a class="btn" href="{% url 'admin_finance_page' %}">💰 Finance / payouts / dues</a>
+    <a class="btn" href="{% url 'admin_customers' %}">👥 Customers</a>
+    <a class="btn" href="{% url 'admin_ai_calls' %}">📞 Support calls</a>
+    <a class="btn" href="{% url 'admin_settings' %}">⚙️ Settings / commission</a>
+  </p>
+</div>
+<div class="card">
   <h3>Bookings by status</h3>
   <p>{% for v,l in status_choices %}<span class="tag">{{ l }}: <strong>{{ by_status|get_item:v|default:0 }}</strong></span>{% endfor %}</p>
   <h3>Revenue by type</h3>

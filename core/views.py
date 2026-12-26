@@ -498,6 +498,8 @@ def admin_dashboard(request):
         "recent_bookings": bookings.select_related("provider", "service")[:10],
         "pending_providers": providers.filter(is_approved=False).order_by("-created_at")[:10],
         "cfg": PlatformSettings.get(),
+        "kyc_pending": providers.filter(is_approved=True).filter(
+            models.Q(aadhaar_verified=False) | models.Q(pan_verified=False) | models.Q(bank_verified=False)).count(),
     }
     return render(request, "core/a_dashboard.html", ctx)
 
