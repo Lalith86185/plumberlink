@@ -34,6 +34,9 @@ TEST_WEBHOOK_SECRET = "nammawork-test-webhook-secret"
 
 
 def gateway_is_test():
+    key = os.environ.get("RAZORPAY_KEY_ID", "")
+    if key:
+        return key.startswith("rzp_test_")
     return not os.environ.get("PAYMENT_GATEWAY_KEY")
 
 
