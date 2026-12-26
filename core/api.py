@@ -1131,3 +1131,51 @@ def provider_notifications_read(request):
     if err: return err
     Notification.objects.filter(audience="worker",provider=profile,is_read=False).update(is_read=True)
     return JsonResponse({"ok":True})
+
+@csrf_exempt
+@require_POST
+def msg91_otp_login(request):
+    """Verify MSG91 widget access token server-side, then login customer or worker."""
+    import os, urllib.request
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    access_token = str(data.get("access_token", "")).strip()
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    name = str(data.get("name", "")).strip()
+    role = str(data.get("role", "customer")).strip()
+    if not access_token or len(phone) != 10:
+        return JsonResponse({"error": "OTP verification token and mobile number required"}, status=400)
+    authkey = os.environ.get("MSG91_AUTHKEY", "")
+    if not authkey:
+        return JsonResponse({"error": "OTP server key not configured yet"}, status=503)
+    req = urllib.request.Request(
+        "https://control.msg91.com/api/v5/widget/verifyAccessToken",
+        data=json.dumps({"authkey": authkey, "access-token": access_token}).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read().decode() or "{}")
+    except Exception:
+        return JsonResponse({"error": "OTP verification failed. Try again."}, status=502)
+    if str(result.get("type", "")).lower() != "success":
+        return JsonResponse({"error": "OTP not verified"}, status=401)
+    if role == "worker":
+        profile = ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
+        if profile is None:
+            return JsonResponse({"error": "No worker account with this mobile number. Please register first."}, status=404)
+        profile.phone_verified = True
+        profile.save(update_fields=["phone_verified"])
+        login(request, profile.user)
+        return JsonResponse({"provider": _provider_json(profile), "token": _make_token(profile.user)})
+    profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is None:
+        from django.contrib.auth.models import User
+        from django.utils.crypto import get_random_string
+        user = User.objects.create_user(username="cust_" + phone,
+            password=get_random_string(32), first_name=name or "Customer")
+        profile = CustomerProfile.objects.create(user=user, phone=phone)
+        Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
+    login(request, profile.user)
+    return JsonResponse({"customer": _customer_json(profile), "token": _make_token(profile.user)})

@@ -118,6 +118,7 @@ urlpatterns = [
     path("api/v1/customer/notifications/read/", api.customer_notifications_read, name="api_customer_notifications_read"),
     path("api/v1/provider/notifications/", api.provider_notifications, name="api_provider_notifications"),
     path("api/v1/provider/notifications/read/", api.provider_notifications_read, name="api_provider_notifications_read"),
+    path("api/v1/otp/msg91-login/", api.msg91_otp_login, name="api_msg91_otp_login"),
     path("api/v1/admin/stats/", api.admin_stats, name="api_admin_stats"),
     path("api/v1/ai-call/", api.ai_call_create, name="api_ai_call"),
     path("api/v1/admin/ai-calls/", api.admin_ai_calls, name="api_admin_ai_calls"),
