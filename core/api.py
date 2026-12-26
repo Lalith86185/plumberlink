@@ -368,7 +368,7 @@ def provider_register(request):
         business_name=str(data.get("business_name", ""))[:120],
         experience_years=max(0, min(60, int(data.get("experience_years") or 0))),
         aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False,
-        aadhaar_photo=request.FILES.get("aadhaar_photo"),
+        aadhaar_photo=None,  # UIDAI: do not store Aadhaar photocopies
         profile_photo=request.FILES.get("profile_photo"),
         work_photo_1=request.FILES.get("work_photo_1"),
         work_photo_2=request.FILES.get("work_photo_2"),
