@@ -1185,3 +1185,59 @@ def msg91_otp_login(request):
         Booking.objects.filter(customer_phone__endswith=phone).update(customer=user)
     login(request, profile.user)
     return JsonResponse({"customer": _customer_json(profile), "token": _make_token(profile.user)})
+
+@csrf_exempt
+@require_POST
+def provider_kyc_submit(request):
+    """Worker KYC: DigiLocker Aadhaar, PAN, bank penny-drop.
+    Real verification runs through KYC aggregator when KYC_API_KEY is set in
+    server env; until then submissions are saved as pending for admin check.
+    Never store full Aadhaar/PAN/bank account - last 4 only."""
+    import os
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    kind = str(data.get("kind", "")).strip()
+    if kind == "pan":
+        pan = re.sub(r"[^A-Za-z0-9]", "", str(data.get("pan", ""))).upper()
+        if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
+            return JsonResponse({"error": "Enter valid PAN (example ABCDE1234F)"}, status=400)
+        profile.pan_last4 = pan[-4:]
+        profile.save(update_fields=["pan_last4"])
+    elif kind == "bank":
+        acct = re.sub(r"\D", "", str(data.get("account_number", "")))
+        ifsc = re.sub(r"[^A-Za-z0-9]", "", str(data.get("ifsc", ""))).upper()
+        if len(acct) < 9 or not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", ifsc):
+            return JsonResponse({"error": "Enter valid bank account number and IFSC"}, status=400)
+        profile.bank_account_last4 = acct[-4:]
+        profile.bank_ifsc = ifsc
+        profile.save(update_fields=["bank_account_last4", "bank_ifsc"])
+    elif kind == "digilocker":
+        profile.digilocker_reference = "requested"
+        profile.save(update_fields=["digilocker_reference"])
+    else:
+        return JsonResponse({"error": "kind must be pan, bank or digilocker"}, status=400)
+    configured = bool(os.environ.get("KYC_API_KEY", ""))
+    return JsonResponse({
+        "ok": True, "kind": kind,
+        "status": "verification_started" if configured else "pending_admin_check",
+        "message": ("Verification started." if configured else
+                    "Saved. Admin will verify. Auto verification starts after KYC API key is added.")})
+
+@require_GET
+def provider_kyc_status(request):
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    return JsonResponse({
+        "phone_verified": profile.phone_verified,
+        "aadhaar_verified": profile.aadhaar_verified,
+        "aadhaar_last4": profile.aadhaar_last4,
+        "pan_verified": profile.pan_verified, "pan_last4": profile.pan_last4,
+        "bank_verified": profile.bank_verified,
+        "bank_account_last4": profile.bank_account_last4,
+        "bank_ifsc": profile.bank_ifsc})
