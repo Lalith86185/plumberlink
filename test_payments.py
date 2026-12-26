@@ -40,6 +40,8 @@ worker = ProviderProfile.objects.create(
     user=wu, display_name="PayTest Worker", phone="9000000001",
     is_approved=True, is_available=True, upi_id="worker@upi")
 staff = User.objects.create_user("paytest_staff", password="x", is_staff=True)
+from core.models import AdminRole
+AdminRole.objects.create(user=staff, role="finance")
 c = Client(HTTP_HOST="localhost")
 c.force_login(wu)
 

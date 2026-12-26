@@ -1,28 +1,73 @@
 """Admin website API — separate static admin site (nammaworkadmin).
 
-Staff-only. Login returns a signed Bearer token (12 hours) because the
+Staff-only, role-based (owner / verifier / support / finance; superuser
+is owner). Login returns a signed Bearer token (12 hours) because the
 admin site is on a different domain than this API, so session cookies
-are blocked cross-site (same reason as the worker site).
+are blocked cross-site (same reason as the worker site). Optional TOTP
+two-factor login per staff user. Every important action is audit-logged.
 """
+import base64
+import csv
+import hashlib
+import hmac
 import json
+import secrets
+import struct
+import time
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from urllib.parse import quote
 
+from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.core import signing
 from django.db.models import Count, Q, Sum
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import (AICallNote, Booking, CustomerProfile, PayoutRequest,
-                     PlatformSettings, ProviderProfile, ServiceCategory,
-                     WalletEntry)
+from .models import (AdminAuditLog, AdminRole, AdminTwoFactor, AICallNote,
+                     Booking, Complaint, CustomerProfile, Locality,
+                     Notification, NotificationLog, PaymentTransaction,
+                     PayoutRequest, PlatformSettings, ProviderProfile,
+                     Review, Service, ServiceCategory, WalletEntry)
 from .payments import wallet_balance
 
 TOKEN_SALT = "nammawork-admin"
 TOKEN_MAX_AGE = 60 * 60 * 12  # 12 hours
+
+# ---------------------------------------------------------------- roles
+ALL_PERMISSIONS = ["dashboard", "workers", "bookings", "customers",
+                   "complaints", "notifications", "support", "finance",
+                   "reports", "catalog", "settings", "team", "audit"]
+ROLE_PERMISSIONS = {
+    "owner": ALL_PERMISSIONS,
+    "verifier": ["dashboard", "workers"],
+    "support": ["dashboard", "bookings", "customers", "complaints",
+                "notifications", "support"],
+    "finance": ["dashboard", "finance", "reports"],
+    # Staff account with no role row yet: least access until owner assigns.
+    "staff": ["dashboard"],
+}
+
+
+def role_of(user):
+    if user is None:
+        return None
+    if user.is_superuser:
+        return "owner"
+    row = AdminRole.objects.filter(user=user).first()
+    return row.role if row else "staff"
+
+
+def permissions_of(user):
+    return ROLE_PERMISSIONS.get(role_of(user), ["dashboard"])
+
+
+def has_perm(user, perm):
+    return user is not None and perm in permissions_of(user)
 
 
 def _body(request):
@@ -36,18 +81,22 @@ def make_admin_token(user):
     return signing.dumps({"uid": user.id}, salt=TOKEN_SALT)
 
 
+def _raw_user(request):
+    # Bearer token (separate admin site) wins over any session cookie.
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            data = signing.loads(auth[7:], salt=TOKEN_SALT,
+                                 max_age=TOKEN_MAX_AGE)
+        except signing.BadSignature:
+            return None
+        return User.objects.filter(pk=data.get("uid")).first()
+    return request.user if request.user.is_authenticated else None
+
+
 def staff_user(request):
     """Staff user from session login or admin Bearer token, else None."""
-    user = request.user if request.user.is_authenticated else None
-    if user is None:
-        auth = request.headers.get("Authorization", "")
-        if auth.startswith("Bearer "):
-            try:
-                data = signing.loads(auth[7:], salt=TOKEN_SALT,
-                                     max_age=TOKEN_MAX_AGE)
-            except signing.BadSignature:
-                return None
-            user = User.objects.filter(pk=data.get("uid")).first()
+    user = _raw_user(request)
     if user is not None and user.is_active and user.is_staff:
         return user
     return None
@@ -56,10 +105,141 @@ def staff_user(request):
 def _require_admin(request):
     user = staff_user(request)
     if user is None:
+        raw = _raw_user(request)
+        if raw is not None and raw.is_active:
+            return None, JsonResponse(
+                {"error": "staff access required"}, status=403)
         return None, JsonResponse({"error": "admin login required"}, status=401)
     return user, None
 
 
+def require_perm(request, perm):
+    """(user, error_response). 401 not logged in, 403 role not allowed."""
+    user, err = _require_admin(request)
+    if err:
+        return None, err
+    if not has_perm(user, perm):
+        return None, JsonResponse(
+            {"error": f"Your role ({role_of(user)}) cannot access this. "
+                      "Ask the owner if you need it."}, status=403)
+    return user, None
+
+
+# ---------------------------------------------------------------- audit
+def audit(user, action, target_type="", target_id="", details=""):
+    try:
+        AdminAuditLog.objects.create(
+            actor=user if (user is not None and getattr(user, "pk", None)) else None,
+            actor_name=(user.username if user is not None else "")[:120],
+            action=action[:60], target_type=str(target_type)[:40],
+            target_id=str(target_id)[:60], details=str(details)[:500])
+    except Exception:
+        pass  # audit must never break the actual action
+
+
+def audit_attempt(username, action, details=""):
+    try:
+        AdminAuditLog.objects.create(
+            actor=None, actor_name=str(username)[:120], action=action[:60],
+            details=str(details)[:500])
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- notify
+def notify_worker(profile, title, body="", booking_ref=""):
+    Notification.objects.create(audience="worker", provider=profile,
+                                title=title[:160], body=body[:300],
+                                booking_ref=booking_ref[:30])
+
+
+def notify_customer(phone, title, body="", booking_ref=""):
+    Notification.objects.create(audience="customer", phone=str(phone)[:20],
+                                title=title[:160], body=body[:300],
+                                booking_ref=booking_ref[:30])
+
+
+# ---------------------------------------------------------------- TOTP
+def _fernet():
+    try:
+        from cryptography.fernet import Fernet
+    except Exception:
+        return None
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(settings.SECRET_KEY.encode()).digest())
+    return Fernet(key)
+
+
+def _encrypt_secret(secret):
+    f = _fernet()
+    if f is not None:
+        return "f:" + f.encrypt(secret.encode()).decode()
+    # Stdlib fallback: XOR stream from HMAC counters + encrypt-then-MAC.
+    key = hashlib.sha256(("totp:" + settings.SECRET_KEY).encode()).digest()
+    nonce = secrets.token_bytes(16)
+    plain = secret.encode()
+    stream = b""
+    counter = 0
+    while len(stream) < len(plain):
+        stream += hmac.new(key, nonce + struct.pack(">I", counter),
+                           hashlib.sha256).digest()
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(plain, stream))
+    tag = hmac.new(key, b"tag" + nonce + cipher, hashlib.sha256).digest()[:16]
+    return "x:" + base64.urlsafe_b64encode(nonce + tag + cipher).decode()
+
+
+def _decrypt_secret(stored):
+    if not stored:
+        return ""
+    try:
+        if stored.startswith("f:"):
+            f = _fernet()
+            return f.decrypt(stored[2:].encode()).decode() if f else ""
+        if stored.startswith("x:"):
+            raw = base64.urlsafe_b64decode(stored[2:].encode())
+            nonce, tag, cipher = raw[:16], raw[16:32], raw[32:]
+            key = hashlib.sha256(("totp:" + settings.SECRET_KEY).encode()).digest()
+            expect = hmac.new(key, b"tag" + nonce + cipher,
+                              hashlib.sha256).digest()[:16]
+            if not hmac.compare_digest(tag, expect):
+                return ""
+            stream = b""
+            counter = 0
+            while len(stream) < len(cipher):
+                stream += hmac.new(key, nonce + struct.pack(">I", counter),
+                                   hashlib.sha256).digest()
+                counter += 1
+            return bytes(a ^ b for a, b in zip(cipher, stream)).decode()
+    except Exception:
+        return ""
+    return ""
+
+
+def totp_code(secret_b32, at=None):
+    """RFC 6238 TOTP, 30s step, 6 digits."""
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    counter = int((at if at is not None else time.time()) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1000000:06d}"
+
+
+def totp_valid(secret_b32, code):
+    code = str(code or "").strip()
+    if not secret_b32 or len(code) != 6 or not code.isdigit():
+        return False
+    now = time.time()
+    return any(hmac.compare_digest(totp_code(secret_b32, now + delta), code)
+               for delta in (-30, 0, 30))
+
+
+def _two_factor_row(user):
+    return AdminTwoFactor.objects.filter(user=user).first()
+
+
+# ---------------------------------------------------------------- login
 @csrf_exempt
 @require_POST
 def admin_login(request):
@@ -68,9 +248,24 @@ def admin_login(request):
     password = str(data.get("password", ""))
     user = authenticate(username=username, password=password)
     if user is None or not user.is_active or not user.is_staff:
+        audit_attempt(username, "login_failed")
         return JsonResponse({"error": "wrong username or password"}, status=401)
+    row = _two_factor_row(user)
+    if row is not None and row.enabled:
+        code = str(data.get("totp_code", "")).strip()
+        if not code:
+            audit(user, "login_2fa_required")
+            return JsonResponse({"two_factor_required": True,
+                                 "username": user.username})
+        if not totp_valid(_decrypt_secret(row.secret_encrypted), code):
+            audit(user, "login_failed", details="wrong 2FA code")
+            return JsonResponse({"error": "wrong 2FA code",
+                                 "two_factor_required": True}, status=401)
+    audit(user, "login_success")
     return JsonResponse({"token": make_admin_token(user),
-                         "username": user.username})
+                         "username": user.username,
+                         "role": role_of(user),
+                         "permissions": permissions_of(user)})
 
 
 @require_GET
@@ -78,10 +273,99 @@ def admin_me(request):
     user, err = _require_admin(request)
     if err:
         return err
-    return JsonResponse({"username": user.username, "email": user.email})
+    row = _two_factor_row(user)
+    return JsonResponse({"username": user.username, "email": user.email,
+                         "role": role_of(user),
+                         "permissions": permissions_of(user),
+                         "two_factor_enabled": bool(row and row.enabled)})
+
+
+# ---------------------------------------------------------------- 2FA own
+@require_GET
+def admin_2fa_status(request):
+    user, err = _require_admin(request)
+    if err:
+        return err
+    row = _two_factor_row(user)
+    return JsonResponse({"enabled": bool(row and row.enabled)})
+
+
+@csrf_exempt
+@require_POST
+def admin_2fa_setup(request):
+    """Start 2FA setup. Secret shown only to this logged-in user, once here."""
+    user, err = _require_admin(request)
+    if err:
+        return err
+    existing = _two_factor_row(user)
+    if existing is not None and existing.enabled and not totp_valid(
+            _decrypt_secret(existing.secret_encrypted),
+            _body(request).get("totp_code", "")):
+        return JsonResponse(
+            {"error": "2FA already on. Enter current code to set up again."},
+            status=400)
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    row, _ = AdminTwoFactor.objects.get_or_create(user=user)
+    row.secret_encrypted = _encrypt_secret(secret)
+    row.enabled = False
+    row.save()
+    label = quote(f"NammaWork Admin:{user.username}")
+    uri = (f"otpauth://totp/{label}?secret={secret}"
+           f"&issuer={quote('NammaWork Admin')}&digits=6&period=30")
+    return JsonResponse({"secret": secret, "otpauth_uri": uri,
+                         "message": "Add this in your authenticator app, "
+                                    "then enter the 6-digit code to confirm."})
+
+
+@csrf_exempt
+@require_POST
+def admin_2fa_confirm(request):
+    user, err = _require_admin(request)
+    if err:
+        return err
+    row = _two_factor_row(user)
+    if row is None or not row.secret_encrypted:
+        return JsonResponse({"error": "start 2FA setup first"}, status=400)
+    if not totp_valid(_decrypt_secret(row.secret_encrypted),
+                      _body(request).get("totp_code", "")):
+        return JsonResponse({"error": "wrong code, try again"}, status=400)
+    row.enabled = True
+    row.save(update_fields=["enabled", "updated_at"])
+    audit(user, "2fa_enabled")
+    return JsonResponse({"ok": True, "enabled": True})
+
+
+@csrf_exempt
+@require_POST
+def admin_2fa_disable(request):
+    user, err = _require_admin(request)
+    if err:
+        return err
+    row = _two_factor_row(user)
+    if row is None or not row.enabled:
+        return JsonResponse({"error": "2FA is not enabled"}, status=400)
+    if not totp_valid(_decrypt_secret(row.secret_encrypted),
+                      _body(request).get("totp_code", "")):
+        return JsonResponse({"error": "wrong code, 2FA stays on"}, status=400)
+    row.enabled = False
+    row.secret_encrypted = ""
+    row.save(update_fields=["enabled", "secret_encrypted", "updated_at"])
+    audit(user, "2fa_disabled")
+    return JsonResponse({"ok": True, "enabled": False})
+
+
+# ---------------------------------------------------------------- JSON
+def _doc_json(verified, masked, verified_at, reference, rejection_reason):
+    return {"verified": bool(verified), "masked": masked or "",
+            "verified_at": verified_at.isoformat() if verified_at else None,
+            "reference": reference or "",
+            "rejection_reason": rejection_reason or ""}
 
 
 def _worker_json(p):
+    complaints = getattr(p, "complaints_count_ann", None)
+    if complaints is None:
+        complaints = p.complaints.count()
     return {
         "id": p.id,
         "name": p.display_name,
@@ -98,10 +382,30 @@ def _worker_json(p):
         "rating_count": p.rating_count,
         "is_approved": p.is_approved,
         "is_available": p.is_available,
+        "is_suspended": p.is_suspended,
+        "suspension_reason": p.suspension_reason,
+        "rejection_reason": p.rejection_reason,
         "is_demo": p.is_demo,
         "is_featured": p.is_featured,
+        "complaints_count": complaints,
+        "repeat_offender": complaints >= 3,
         "wallet_balance": str(wallet_balance(p)),
         "kyc": {
+            "phone": _doc_json(p.phone_verified, p.phone[-4:],
+                               p.phone_verified_at, "", ""),
+            "aadhaar": _doc_json(p.aadhaar_verified,
+                                 ("••••" + p.aadhaar_last4) if p.aadhaar_last4 else "",
+                                 p.aadhaar_verified_at, p.digilocker_reference,
+                                 p.aadhaar_rejection_reason),
+            "pan": _doc_json(p.pan_verified,
+                             ("••••" + p.pan_last4) if p.pan_last4 else "",
+                             p.pan_verified_at, p.pan_reference,
+                             p.pan_rejection_reason),
+            "bank": _doc_json(p.bank_verified,
+                              ("••••" + p.bank_account_last4) if p.bank_account_last4 else "",
+                              p.bank_verified_at, p.bank_reference,
+                              p.bank_rejection_reason),
+            # legacy flat keys (older admin UI / checks)
             "phone_verified": p.phone_verified,
             "aadhaar_verified": p.aadhaar_verified,
             "aadhaar_last4": p.aadhaar_last4,
@@ -118,13 +422,19 @@ def _worker_json(p):
 
 def _booking_json(b):
     return {
+        "id": b.id,
         "ref": b.ref_code,
         "status": b.status,
         "customer_name": b.customer_name,
         "customer_phone": b.customer_phone,
         "worker": b.provider.display_name if b.provider else "",
+        "worker_id": b.provider_id,
         "service": b.service.name if b.service else "",
+        "service_id": b.service_id,
+        "category": (b.service.category.name
+                     if b.service and b.service.category_id else ""),
         "locality": b.locality.name if b.locality else "",
+        "locality_id": b.locality_id,
         "area_detail": b.area_detail,
         "preferred_date": b.preferred_date.isoformat() if b.preferred_date else "",
         "preferred_time": b.preferred_time,
@@ -137,9 +447,28 @@ def _booking_json(b):
     }
 
 
+def _customer_json(c):
+    complaints = getattr(c, "complaints_count_ann", None)
+    if complaints is None:
+        complaints = Complaint.objects.filter(
+            customer_phone__endswith=c.phone[-10:]).count()
+    return {
+        "id": c.id,
+        "name": c.user.get_full_name() or c.user.first_name or c.user.username,
+        "phone": c.phone,
+        "bookings": getattr(c, "n_bookings", 0),
+        "is_blocked": c.is_blocked,
+        "block_reason": c.block_reason,
+        "complaints_count": complaints,
+        "repeat_offender": complaints >= 3,
+        "created_at": c.created_at.isoformat(),
+    }
+
+
+# ---------------------------------------------------------------- dashboard
 @require_GET
 def admin_dashboard(request):
-    user, err = _require_admin(request)
+    user, err = require_perm(request, "dashboard")
     if err:
         return err
     providers = ProviderProfile.objects.all()
@@ -148,22 +477,48 @@ def admin_dashboard(request):
                      .annotate(n=Count("id")).values_list("status", "n"))
     dues = (WalletEntry.objects.values("provider_id")
             .annotate(balance=Sum("amount")).filter(balance__lt=0))
+    completed = bookings.filter(status="completed")
+    agg = completed.aggregate(commission=Sum("commission_amount"),
+                              amount=Sum("final_amount"),
+                              worker=Sum("worker_earning"))
+    refunds = PaymentTransaction.objects.filter(purpose="refund")
+    pending_verification = providers.filter(
+        Q(is_approved=False) | Q(aadhaar_verified=False)
+        | Q(pan_verified=False) | Q(bank_verified=False)).count()
     return JsonResponse({
         "username": user.username,
+        "role": role_of(user),
         "workers_total": providers.count(),
         "workers_pending": providers.filter(is_approved=False).count(),
         "workers_approved": providers.filter(is_approved=True).count(),
-        "workers_online": providers.filter(is_approved=True, is_available=True).count(),
+        "workers_online": providers.filter(
+            is_approved=True, is_available=True, is_suspended=False).count(),
+        "workers_suspended": providers.filter(is_suspended=True).count(),
         "workers_demo": providers.filter(is_demo=True).count(),
+        "pending_verifications": pending_verification,
         "kyc_incomplete": providers.filter(is_approved=True).filter(
             Q(aadhaar_verified=False) | Q(pan_verified=False)
             | Q(bank_verified=False)).count(),
         "customers_total": CustomerProfile.objects.count(),
+        "customers_blocked": CustomerProfile.objects.filter(is_blocked=True).count(),
         "bookings_total": bookings.count(),
-        "bookings_today": bookings.filter(created_at__date=timezone.localdate()).count(),
+        "bookings_today": bookings.filter(
+            created_at__date=timezone.localdate()).count(),
         "bookings_by_status": by_status,
-        "commission_total": str(bookings.filter(status="completed").aggregate(
-            t=Sum("commission_amount"))["t"] or 0),
+        "open_complaints": Complaint.objects.exclude(
+            status=Complaint.STATUS_RESOLVED).count(),
+        "earnings": {
+            "commission_total": str(agg["commission"] or 0),
+            "completed_amount": f"{agg['amount'] or 0:.2f}",
+            "worker_earnings_total": str(agg["worker"] or 0),
+            "payouts_paid_total": str(PayoutRequest.objects.filter(
+                status="paid").aggregate(t=Sum("amount"))["t"] or 0),
+            "refunds_total": str(refunds.aggregate(t=Sum("amount"))["t"] or 0),
+            "refunds_count": refunds.count(),
+            "failed_payments": PaymentTransaction.objects.filter(
+                status="failed").count(),
+        },
+        "commission_total": str(agg["commission"] or 0),
         "dues_total": str(sum((-d["balance"] for d in dues), Decimal("0"))),
         "dues_workers": dues.count(),
         "payouts_pending": PayoutRequest.objects.filter(status="requested").count(),
@@ -172,29 +527,36 @@ def admin_dashboard(request):
         "support_overdue": sum(1 for n in AICallNote.objects.exclude(
             status=AICallNote.STATUS_RESOLVED) if n.is_overdue),
         "categories_active": ServiceCategory.objects.filter(active=True).count(),
-        "recent_bookings": [_booking_json(b) for b in bookings.select_related(
-            "provider", "service", "locality")[:10]],
-        "pending_workers": [_worker_json(p) for p in providers.filter(
+        "recent_bookings": ([_booking_json(b) for b in bookings.select_related(
+            "provider", "service__category", "locality")[:10]]
+            if has_perm(user, "bookings") else []),
+        "pending_workers": ([_worker_json(p) for p in providers.filter(
             is_approved=False).select_related("user").prefetch_related(
             "areas", "offered_services__service__category")
-            .order_by("-created_at")[:10]],
+            .annotate(complaints_count_ann=Count("complaints", distinct=True))
+            .order_by("-created_at")[:10]]
+            if has_perm(user, "workers") else []),
     })
 
 
+# ---------------------------------------------------------------- workers
 @require_GET
 def admin_workers(request):
-    _, err = _require_admin(request)
+    _, err = require_perm(request, "workers")
     if err:
         return err
     tab = request.GET.get("tab", "pending")
     q = request.GET.get("q", "").strip()
     qs = (ProviderProfile.objects.select_related("user")
           .prefetch_related("areas", "offered_services__service__category")
+          .annotate(complaints_count_ann=Count("complaints", distinct=True))
           .order_by("-created_at"))
     if tab == "pending":
         qs = qs.filter(is_approved=False)
     elif tab == "approved":
-        qs = qs.filter(is_approved=True)
+        qs = qs.filter(is_approved=True, is_suspended=False)
+    elif tab == "suspended":
+        qs = qs.filter(is_suspended=True)
     elif tab == "demo":
         qs = qs.filter(is_demo=True)
     if q:
@@ -207,28 +569,60 @@ def admin_workers(request):
     })
 
 
+_DOC_FIELDS = {
+    "phone": ("phone_verified", "phone_verified_at", None, None),
+    "aadhaar": ("aadhaar_verified", "aadhaar_verified_at",
+                "digilocker_reference", "aadhaar_rejection_reason"),
+    "pan": ("pan_verified", "pan_verified_at", "pan_reference",
+            "pan_rejection_reason"),
+    "bank": ("bank_verified", "bank_verified_at", "bank_reference",
+             "bank_rejection_reason"),
+}
+
+
 @csrf_exempt
 @require_POST
 def admin_worker_action(request, pk):
-    _, err = _require_admin(request)
+    user, err = require_perm(request, "workers")
     if err:
         return err
-    profile = ProviderProfile.objects.filter(pk=pk).first()
+    profile = ProviderProfile.objects.select_related("user").filter(pk=pk).first()
     if profile is None:
         return JsonResponse({"error": "worker not found"}, status=404)
-    action = str(_body(request).get("action", ""))
+    data = _body(request)
+    action = str(data.get("action", ""))
+    reason = str(data.get("reason", "")).strip()[:255]
     now = timezone.now()
-    if action == "verify_phone":
-        profile.phone_verified = True
-        profile.phone_verified_at = now
-    elif action == "verify_aadhaar":
-        profile.aadhaar_verified = True
-        profile.aadhaar_verification_method = "manual"
-        profile.aadhaar_verified_at = now
-    elif action == "verify_pan":
-        profile.pan_verified = True
-    elif action == "verify_bank":
-        profile.bank_verified = True
+
+    if action.startswith("verify_") and action[7:] in _DOC_FIELDS:
+        doc = action[7:]
+        verified_f, at_f, ref_f, reason_f = _DOC_FIELDS[doc]
+        setattr(profile, verified_f, True)
+        setattr(profile, at_f, now)
+        reference = str(data.get("reference", "")).strip()[:120]
+        if ref_f:
+            setattr(profile, ref_f, reference or
+                    f"ADM-{now:%Y%m%d}-{profile.id}-{doc.upper()}")
+        if reason_f:
+            setattr(profile, reason_f, "")
+        if doc == "aadhaar":
+            profile.aadhaar_verification_method = "manual"
+        profile.save()
+        audit(user, f"worker_verify_{doc}", "worker", profile.id,
+              profile.display_name)
+    elif action.startswith("reject_") and action[7:] in _DOC_FIELDS \
+            and action[7:] != "phone":
+        doc = action[7:]
+        if not reason:
+            return JsonResponse(
+                {"error": "rejection reason is required"}, status=400)
+        verified_f, at_f, ref_f, reason_f = _DOC_FIELDS[doc]
+        setattr(profile, verified_f, False)
+        setattr(profile, at_f, None)
+        setattr(profile, reason_f, reason)
+        profile.save()
+        audit(user, f"worker_reject_{doc}", "worker", profile.id,
+              f"{profile.display_name}: {reason}")
     elif action == "approve":
         missing = [name for name, ok in [
             ("phone", profile.phone_verified),
@@ -240,27 +634,61 @@ def admin_worker_action(request, pk):
             return JsonResponse(
                 {"error": "Cannot approve yet. Verify first: " + ", ".join(missing)},
                 status=400)
+        if profile.is_suspended:
+            return JsonResponse(
+                {"error": "Worker is suspended. Reactivate first."}, status=400)
         profile.is_approved = True
+        profile.rejection_reason = ""
+        profile.save()
+        audit(user, "worker_approve", "worker", profile.id, profile.display_name)
+        notify_worker(profile, "✅ You are approved on NammaWork",
+                      "You can now go online and accept jobs.")
     elif action == "reject":
         profile.is_approved = False
+        profile.rejection_reason = reason
+        profile.save()
+        audit(user, "worker_reject", "worker", profile.id,
+              f"{profile.display_name}: {reason}")
+    elif action == "suspend":
+        profile.is_suspended = True
+        profile.suspension_reason = reason
+        profile.is_available = False
+        profile.save()
+        audit(user, "worker_suspend", "worker", profile.id,
+              f"{profile.display_name}: {reason}")
+        notify_worker(profile, "⛔ Your NammaWork account is suspended",
+                      reason or "Contact NammaWork support.")
+    elif action == "reactivate":
+        profile.is_suspended = False
+        profile.suspension_reason = ""
+        profile.save()
+        audit(user, "worker_reactivate", "worker", profile.id,
+              profile.display_name)
+        notify_worker(profile, "✅ Your NammaWork account is active again",
+                      "You can go online and accept jobs.")
     elif action == "feature":
         profile.is_featured = True
+        profile.save()
+        audit(user, "worker_feature", "worker", profile.id, profile.display_name)
     elif action == "unfeature":
         profile.is_featured = False
+        profile.save()
+        audit(user, "worker_unfeature", "worker", profile.id, profile.display_name)
     else:
         return JsonResponse({"error": "unknown action"}, status=400)
-    profile.save()
     return JsonResponse({"ok": True, "worker": _worker_json(profile)})
 
 
+# ---------------------------------------------------------------- bookings
 @require_GET
 def admin_bookings(request):
-    _, err = _require_admin(request)
+    _, err = require_perm(request, "bookings")
     if err:
         return err
     status = request.GET.get("status", "").strip()
     q = request.GET.get("q", "").strip()
-    qs = (Booking.objects.select_related("provider", "service", "locality")
+    qs = (Booking.objects.select_related("provider", "service__category",
+                                         "locality")
           .order_by("-created_at"))
     if status:
         qs = qs.filter(status=status)
@@ -268,29 +696,146 @@ def admin_bookings(request):
         qs = qs.filter(Q(ref_code__icontains=q) | Q(customer_name__icontains=q)
                        | Q(customer_phone__icontains=q)
                        | Q(provider__display_name__icontains=q))
-    return JsonResponse({"results": [_booking_json(b) for b in qs[:100]]})
+    assignable = (ProviderProfile.objects.filter(
+        is_approved=True, is_suspended=False)
+        .order_by("display_name")[:200])
+    return JsonResponse({
+        "results": [_booking_json(b) for b in qs[:100]],
+        "assignable_workers": [{"id": p.id, "name": p.display_name,
+                                "online": p.is_available} for p in assignable],
+    })
 
 
-@require_GET
-def admin_customers(request):
-    _, err = _require_admin(request)
+@csrf_exempt
+@require_POST
+def admin_booking_action(request, ref):
+    user, err = require_perm(request, "bookings")
     if err:
         return err
+    booking = (Booking.objects.select_related("provider", "service", "locality")
+               .filter(ref_code=ref).first())
+    if booking is None:
+        return JsonResponse({"error": "booking not found"}, status=404)
+    data = _body(request)
+    action = str(data.get("action", ""))
+
+    if action == "status":
+        new_status = str(data.get("status", "")).strip()
+        if new_status not in dict(Booking.STATUS_CHOICES):
+            return JsonResponse({"error": "invalid status"}, status=400)
+        old = booking.status
+        booking.status = new_status
+        booking.save(update_fields=["status", "updated_at"])
+        audit(user, "booking_status", "booking", booking.ref_code,
+              f"{old} -> {new_status}")
+        notify_customer(booking.customer_phone,
+                        f"Booking {booking.ref_code}: {new_status.replace('_', ' ')}",
+                        "", booking.ref_code)
+        if booking.provider_id:
+            notify_worker(booking.provider,
+                          f"Booking {booking.ref_code} is now "
+                          f"{new_status.replace('_', ' ')}", "", booking.ref_code)
+    elif action == "reassign":
+        new_worker = ProviderProfile.objects.filter(
+            pk=data.get("provider_id"), is_approved=True,
+            is_suspended=False).first()
+        if new_worker is None:
+            return JsonResponse(
+                {"error": "choose an approved, not suspended worker"},
+                status=400)
+        old_worker = booking.provider
+        booking.provider = new_worker
+        booking.save(update_fields=["provider", "updated_at"])
+        audit(user, "booking_reassign", "booking", booking.ref_code,
+              f"{old_worker.display_name if old_worker else '-'} -> "
+              f"{new_worker.display_name}")
+        notify_customer(booking.customer_phone,
+                        f"New professional for {booking.ref_code}",
+                        new_worker.display_name, booking.ref_code)
+        notify_worker(new_worker, f"🆕 Job assigned: {booking.ref_code}",
+                      booking.service.name if booking.service else "",
+                      booking.ref_code)
+        if old_worker and old_worker.id != new_worker.id:
+            notify_worker(old_worker,
+                          f"Booking {booking.ref_code} moved to another worker",
+                          "", booking.ref_code)
+    else:
+        return JsonResponse({"error": "unknown action"}, status=400)
+    return JsonResponse({"ok": True, "booking": _booking_json(booking)})
+
+
+# ---------------------------------------------------------------- customers
+@require_GET
+def admin_customers(request):
+    _, err = require_perm(request, "customers")
+    if err:
+        return err
+    q = request.GET.get("q", "").strip()
     qs = (CustomerProfile.objects.select_related("user")
-          .annotate(n_bookings=Count("user__customer_bookings"))
-          .order_by("-created_at")[:100])
-    return JsonResponse({"results": [{
-        "id": c.id,
-        "name": c.user.get_full_name() or c.user.first_name or c.user.username,
-        "phone": c.phone,
-        "bookings": c.n_bookings,
-        "created_at": c.created_at.isoformat(),
-    } for c in qs]})
+          .annotate(n_bookings=Count("user__customer_bookings", distinct=True))
+          .order_by("-created_at"))
+    if q:
+        qs = qs.filter(Q(phone__icontains=q)
+                       | Q(user__first_name__icontains=q)
+                       | Q(user__username__icontains=q))
+    return JsonResponse({"results": [_customer_json(c) for c in qs[:100]]})
 
 
 @require_GET
+def admin_customer_detail(request, pk):
+    _, err = require_perm(request, "customers")
+    if err:
+        return err
+    c = (CustomerProfile.objects.select_related("user")
+         .annotate(n_bookings=Count("user__customer_bookings", distinct=True))
+         .filter(pk=pk).first())
+    if c is None:
+        return JsonResponse({"error": "customer not found"}, status=404)
+    bookings = (Booking.objects.filter(
+        Q(customer=c.user) | Q(customer_phone__endswith=c.phone[-10:]))
+        .select_related("provider", "service__category", "locality")
+        .order_by("-created_at")[:100])
+    complaints = Complaint.objects.filter(
+        customer_phone__endswith=c.phone[-10:]).order_by("-created_at")[:50]
+    return JsonResponse({
+        "customer": _customer_json(c),
+        "bookings": [_booking_json(b) for b in bookings],
+        "complaints": [_complaint_json(x) for x in complaints],
+    })
+
+
+@csrf_exempt
+@require_POST
+def admin_customer_action(request, pk):
+    user, err = require_perm(request, "customers")
+    if err:
+        return err
+    c = CustomerProfile.objects.select_related("user").filter(pk=pk).first()
+    if c is None:
+        return JsonResponse({"error": "customer not found"}, status=404)
+    data = _body(request)
+    action = str(data.get("action", ""))
+    reason = str(data.get("reason", "")).strip()[:255]
+    if action == "block":
+        c.is_blocked = True
+        c.block_reason = reason
+        c.save(update_fields=["is_blocked", "block_reason"])
+        audit(user, "customer_block", "customer", c.id,
+              f"{c.phone}: {reason}")
+    elif action == "unblock":
+        c.is_blocked = False
+        c.block_reason = ""
+        c.save(update_fields=["is_blocked", "block_reason"])
+        audit(user, "customer_unblock", "customer", c.id, c.phone)
+    else:
+        return JsonResponse({"error": "unknown action"}, status=400)
+    return JsonResponse({"ok": True, "customer": _customer_json(c)})
+
+
+# ---------------------------------------------------------------- support
+@require_GET
 def admin_support(request):
-    _, err = _require_admin(request)
+    _, err = require_perm(request, "support")
     if err:
         return err
     qs = AICallNote.objects.select_related("assigned_to").order_by(
@@ -308,7 +853,7 @@ def admin_support(request):
 @csrf_exempt
 @require_POST
 def admin_support_action(request, pk):
-    user, err = _require_admin(request)
+    user, err = require_perm(request, "support")
     if err:
         return err
     note = AICallNote.objects.filter(pk=pk).first()
@@ -326,13 +871,165 @@ def admin_support_action(request, pk):
     else:
         return JsonResponse({"error": "unknown action"}, status=400)
     note.save()
+    audit(user, f"support_{action}", "support", note.ref_code)
     return JsonResponse({"ok": True, "status": note.status})
 
 
+# ---------------------------------------------------------------- catalog
+def _category_json(c):
+    return {"id": c.id, "name": c.name, "slug": c.slug, "icon": c.icon,
+            "tagline": c.tagline, "description": c.description,
+            "active": c.active, "sort_order": c.sort_order,
+            "services": getattr(c, "n_services", c.services.count())}
+
+
+def _service_admin_json(s):
+    return {"id": s.id, "name": s.name, "slug": s.slug,
+            "category_id": s.category_id,
+            "category": s.category.name if s.category_id else "",
+            "base_price": f"{s.base_price:.2f}" if s.base_price is not None else None,
+            "duration": s.duration, "active": s.active,
+            "short_description": s.short_description}
+
+
+def _locality_json(loc):
+    return {"id": loc.id, "name": loc.name, "slug": loc.slug,
+            "city": loc.city, "active": loc.active}
+
+
+@require_GET
+def admin_catalog(request):
+    _, err = require_perm(request, "catalog")
+    if err:
+        return err
+    cats = (ServiceCategory.objects.all()
+            .annotate(n_services=Count("services", distinct=True))
+            .order_by("sort_order", "name"))
+    services = (Service.objects.select_related("category")
+                .order_by("category__sort_order", "category__name",
+                          "sort_order", "name")[:300])
+    localities = Locality.objects.all().order_by("city", "name")[:300]
+    return JsonResponse({
+        "categories": [_category_json(c) for c in cats],
+        "services": [_service_admin_json(s) for s in services],
+        "localities": [_locality_json(loc) for loc in localities],
+    })
+
+
+def _apply_fields(obj, data, fields):
+    for f in fields:
+        if f in data:
+            setattr(obj, f, data[f])
+
+
+@csrf_exempt
+@require_POST
+def admin_category_save(request, pk=None):
+    user, err = require_perm(request, "catalog")
+    if err:
+        return err
+    data = _body(request)
+    cat = ServiceCategory.objects.filter(pk=pk).first() if pk else ServiceCategory()
+    if pk and cat is None:
+        return JsonResponse({"error": "category not found"}, status=404)
+    _apply_fields(cat, data, ["name", "icon", "tagline", "description",
+                              "active", "sort_order"])
+    cat.name = str(cat.name or "").strip()[:100]
+    if not cat.name:
+        return JsonResponse({"error": "category name required"}, status=400)
+    cat.icon = str(cat.icon or "🔧")[:8]
+    cat.save()
+    audit(user, "category_edit" if pk else "category_create",
+          "category", cat.id, cat.name)
+    return JsonResponse({"ok": True, "category": _category_json(cat)})
+
+
+@csrf_exempt
+@require_POST
+def admin_category_toggle(request, pk):
+    user, err = require_perm(request, "catalog")
+    if err:
+        return err
+    cat = ServiceCategory.objects.filter(pk=pk).first()
+    if cat is None:
+        return JsonResponse({"error": "category not found"}, status=404)
+    cat.active = not cat.active
+    cat.save(update_fields=["active"])
+    audit(user, "category_toggle", "category", cat.id,
+          f"{cat.name} active={cat.active}")
+    return JsonResponse({"ok": True, "id": cat.id, "active": cat.active})
+
+
+@csrf_exempt
+@require_POST
+def admin_service_save(request, pk=None):
+    user, err = require_perm(request, "catalog")
+    if err:
+        return err
+    data = _body(request)
+    svc = (Service.objects.select_related("category").filter(pk=pk).first()
+           if pk else Service())
+    if pk and svc is None:
+        return JsonResponse({"error": "service not found"}, status=404)
+    if "category_id" in data:
+        cat = ServiceCategory.objects.filter(pk=data["category_id"]).first()
+        if cat is None:
+            return JsonResponse({"error": "category not found"}, status=400)
+        svc.category = cat
+    _apply_fields(svc, data, ["name", "duration", "active",
+                              "short_description", "sort_order"])
+    if "base_price" in data:
+        if data["base_price"] in (None, ""):
+            svc.base_price = None
+        else:
+            try:
+                svc.base_price = Decimal(str(data["base_price"]))
+            except InvalidOperation:
+                return JsonResponse({"error": "valid rate required"}, status=400)
+            if svc.base_price < 0:
+                return JsonResponse({"error": "rate cannot be negative"},
+                                    status=400)
+    svc.name = str(svc.name or "").strip()[:120]
+    if not svc.name or not svc.category_id:
+        return JsonResponse({"error": "service name and category required"},
+                            status=400)
+    svc.save()
+    audit(user, "service_edit" if pk else "service_create",
+          "service", svc.id, f"{svc.name} rate={svc.base_price}")
+    return JsonResponse({"ok": True, "service": _service_admin_json(svc)})
+
+
+@csrf_exempt
+@require_POST
+def admin_locality_save(request, pk=None):
+    user, err = require_perm(request, "catalog")
+    if err:
+        return err
+    data = _body(request)
+    loc = Locality.objects.filter(pk=pk).first() if pk else Locality()
+    if pk and loc is None:
+        return JsonResponse({"error": "area not found"}, status=404)
+    _apply_fields(loc, data, ["name", "city", "active"])
+    loc.name = str(loc.name or "").strip()[:100]
+    loc.city = str(loc.city or "Bengaluru").strip()[:100]
+    if not loc.name:
+        return JsonResponse({"error": "area name required"}, status=400)
+    if Locality.objects.filter(name=loc.name).exclude(pk=loc.pk).exists():
+        return JsonResponse({"error": "area already exists"}, status=400)
+    loc.save()
+    audit(user, "locality_edit" if pk else "locality_create",
+          "locality", loc.id, f"{loc.name}, {loc.city}")
+    return JsonResponse({"ok": True, "locality": _locality_json(loc)})
+
+
+# ---------------------------------------------------------------- settings
 @csrf_exempt
 def admin_settings(request):
-    """GET: commission + categories. POST: update commission/support phone."""
-    _, err = _require_admin(request)
+    """GET: commission + categories. POST: update commission/support phone.
+
+    Reading is allowed for owner only too (settings tab is owner area;
+    2FA section in the UI uses its own endpoints for any staff)."""
+    user, err = require_perm(request, "settings")
     if err:
         return err
     cfg = PlatformSettings.get()
@@ -351,27 +1048,424 @@ def admin_settings(request):
         if "support_phone" in data:
             cfg.support_phone = str(data["support_phone"]).strip()[:20]
         cfg.save()
+        audit(user, "settings_save", "settings", cfg.pk,
+              f"commission={cfg.commission_percent}%")
     cats = (ServiceCategory.objects.all()
             .annotate(n_services=Count("services", distinct=True))
             .order_by("sort_order", "name"))
     return JsonResponse({
         "commission_percent": f"{cfg.commission_percent:.2f}",
         "support_phone": cfg.support_phone,
-        "categories": [{"id": c.id, "name": c.name, "slug": c.slug,
-                        "icon": c.icon, "active": c.active,
-                        "services": c.n_services} for c in cats],
+        "categories": [_category_json(c) for c in cats],
+    })
+
+
+# ---------------------------------------------------------------- complaints
+def _complaint_json(x):
+    phone_count = 0
+    provider_count = 0
+    if x.customer_phone:
+        phone_count = Complaint.objects.filter(
+            customer_phone__endswith=x.customer_phone[-10:]).count()
+    if x.provider_id:
+        provider_count = Complaint.objects.filter(provider_id=x.provider_id).count()
+    return {
+        "id": x.id, "status": x.status, "category": x.category,
+        "message": x.message, "customer_name": x.customer_name,
+        "customer_phone": x.customer_phone,
+        "booking_ref": x.booking.ref_code if x.booking_id else "",
+        "worker": x.provider.display_name if x.provider_id else "",
+        "worker_id": x.provider_id,
+        "assigned_to": x.assigned_to.username if x.assigned_to_id else None,
+        "resolution": x.resolution,
+        "customer_complaints": phone_count,
+        "worker_complaints": provider_count,
+        "repeat_offender": phone_count >= 3 or provider_count >= 3,
+        "created_at": x.created_at.isoformat(),
+    }
+
+
+@csrf_exempt
+def admin_complaints(request):
+    user, err = require_perm(request, "complaints")
+    if err:
+        return err
+    if request.method == "POST":
+        data = _body(request)
+        message = str(data.get("message", "")).strip()
+        if not message:
+            return JsonResponse({"error": "complaint message required"},
+                                status=400)
+        booking = None
+        if data.get("booking_ref"):
+            booking = Booking.objects.filter(
+                ref_code=str(data["booking_ref"]).strip()).first()
+        provider = None
+        if data.get("provider_id"):
+            provider = ProviderProfile.objects.filter(
+                pk=data["provider_id"]).first()
+        elif booking is not None:
+            provider = booking.provider
+        x = Complaint.objects.create(
+            booking=booking, provider=provider,
+            customer_name=str(data.get("customer_name", ""))[:120],
+            customer_phone=str(data.get("customer_phone", ""))[:20],
+            category=str(data.get("category", ""))[:60],
+            message=message[:2000])
+        audit(user, "complaint_create", "complaint", x.id, x.category)
+        return JsonResponse({"ok": True, "complaint": _complaint_json(x)},
+                            status=201)
+    status = request.GET.get("status", "").strip()
+    qs = (Complaint.objects.select_related("booking", "provider", "assigned_to")
+          .order_by("-created_at"))
+    if status:
+        qs = qs.filter(status=status)
+    return JsonResponse({"results": [_complaint_json(x) for x in qs[:100]]})
+
+
+@csrf_exempt
+@require_POST
+def admin_complaint_action(request, pk):
+    user, err = require_perm(request, "complaints")
+    if err:
+        return err
+    x = Complaint.objects.filter(pk=pk).first()
+    if x is None:
+        return JsonResponse({"error": "complaint not found"}, status=404)
+    data = _body(request)
+    status = str(data.get("status", "")).strip()
+    if status:
+        if status not in dict(Complaint.STATUS_CHOICES):
+            return JsonResponse({"error": "invalid status"}, status=400)
+        x.status = status
+    if "resolution" in data:
+        x.resolution = str(data["resolution"])[:2000]
+    if data.get("assign_to_me"):
+        x.assigned_to = user
+        if x.status == Complaint.STATUS_OPEN:
+            x.status = Complaint.STATUS_IN_PROGRESS
+    x.save()
+    audit(user, "complaint_status", "complaint", x.id, x.status)
+    return JsonResponse({"ok": True, "complaint": _complaint_json(x)})
+
+
+@require_GET
+def admin_reviews(request):
+    _, err = require_perm(request, "complaints")
+    if err:
+        return err
+    qs = (Review.objects.select_related("provider", "booking")
+          .order_by("-created_at")[:100])
+    return JsonResponse({"results": [{
+        "id": r.id, "rating": r.rating, "comment": r.comment,
+        "customer_name": r.customer_name,
+        "worker": r.provider.display_name if r.provider_id else "",
+        "booking_ref": r.booking.ref_code if r.booking_id else "",
+        "is_demo": r.is_demo, "created_at": r.created_at.isoformat(),
+    } for r in qs]})
+
+
+@csrf_exempt
+@require_POST
+def admin_review_delete(request, pk):
+    user, err = require_perm(request, "complaints")
+    if err:
+        return err
+    r = Review.objects.select_related("provider").filter(pk=pk).first()
+    if r is None:
+        return JsonResponse({"error": "review not found"}, status=404)
+    provider = r.provider
+    detail = f"{r.rating} star by {r.customer_name} for {provider.display_name}"
+    r.delete()
+    provider.refresh_rating()
+    audit(user, "review_delete", "review", pk, detail)
+    return JsonResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- notify
+@require_GET
+def admin_notify_log(request):
+    _, err = require_perm(request, "notifications")
+    if err:
+        return err
+    logs = NotificationLog.objects.select_related("sent_by")[:50]
+    workers = (ProviderProfile.objects.filter(is_approved=True,
+                                              is_suspended=False)
+               .order_by("display_name")[:200])
+    return JsonResponse({
+        "results": [{
+            "id": log.id, "channel": log.channel, "audience": log.audience,
+            "target": log.target, "title": log.title, "body": log.body,
+            "status": log.status, "detail": log.detail,
+            "sent_by": log.sent_by.username if log.sent_by_id else None,
+            "created_at": log.created_at.isoformat(),
+        } for log in logs],
+        "workers": [{"id": p.id, "name": p.display_name} for p in workers],
+        "channel_note": "App messages are sent in the app. SMS/WhatsApp "
+                        "provider is not configured yet (DLT pending), so "
+                        "those are recorded as NOT sent.",
     })
 
 
 @csrf_exempt
 @require_POST
-def admin_category_toggle(request, pk):
-    _, err = _require_admin(request)
+def admin_notify_send(request):
+    user, err = require_perm(request, "notifications")
     if err:
         return err
-    cat = ServiceCategory.objects.filter(pk=pk).first()
-    if cat is None:
-        return JsonResponse({"error": "category not found"}, status=404)
-    cat.active = not cat.active
-    cat.save(update_fields=["active"])
-    return JsonResponse({"ok": True, "id": cat.id, "active": cat.active})
+    data = _body(request)
+    channel = str(data.get("channel", "app")).strip()
+    audience = str(data.get("audience", "")).strip()
+    title = str(data.get("title", "")).strip()[:160]
+    body = str(data.get("body", "")).strip()[:500]
+    if channel not in ("app", "sms", "whatsapp"):
+        return JsonResponse({"error": "invalid channel"}, status=400)
+    if audience not in ("worker", "customer", "all_workers", "all_customers"):
+        return JsonResponse({"error": "invalid audience"}, status=400)
+    if not title:
+        return JsonResponse({"error": "title required"}, status=400)
+
+    target = ""
+    recipients = []  # ("worker", profile) / ("customer", phone)
+    if audience == "worker":
+        profile = ProviderProfile.objects.filter(
+            pk=data.get("provider_id")).first()
+        if profile is None:
+            return JsonResponse({"error": "choose a worker"}, status=400)
+        target = f"{profile.display_name} (#{profile.id})"
+        recipients = [("worker", profile)]
+    elif audience == "customer":
+        phone = "".join(ch for ch in str(data.get("phone", "")) if ch.isdigit())
+        if len(phone) < 10:
+            return JsonResponse({"error": "enter customer mobile number"},
+                                status=400)
+        target = phone
+        recipients = [("customer", phone)]
+    elif audience == "all_workers":
+        recipients = [("worker", p) for p in ProviderProfile.objects.filter(
+            is_approved=True, is_suspended=False)[:1000]]
+        target = f"{len(recipients)} approved workers"
+    else:
+        recipients = [("customer", c.phone) for c in
+                      CustomerProfile.objects.filter(is_blocked=False)[:1000]]
+        target = f"{len(recipients)} customers"
+
+    if channel == "app":
+        Notification.objects.bulk_create([
+            Notification(audience=kind,
+                         provider=obj if kind == "worker" else None,
+                         phone=obj if kind == "customer" else "",
+                         title=title, body=body[:300])
+            for kind, obj in recipients])
+        status = "sent_app"
+        detail = f"{len(recipients)} app notification(s) created"
+        message = f"✅ Sent in app to {len(recipients)} person(s)."
+    else:
+        status = "not_configured"
+        detail = (f"{channel.upper()} provider not configured (DLT pending). "
+                  "Message was NOT sent.")
+        message = (f"⚠️ NOT sent. {channel.upper()} provider is not "
+                   "configured yet. Recorded in log only.")
+    log = NotificationLog.objects.create(
+        channel=channel, audience=audience, target=target[:120],
+        title=title, body=body, status=status, detail=detail, sent_by=user)
+    audit(user, "notification_send", "notification", log.id,
+          f"{channel}/{audience} {status}: {title}")
+    return JsonResponse({"ok": True, "status": status, "message": message,
+                         "recipients": len(recipients), "log_id": log.id})
+
+
+# ---------------------------------------------------------------- reports
+def _report_qs(request):
+    qs = (Booking.objects.select_related("provider", "service__category",
+                                         "locality")
+          .order_by("-created_at"))
+    date_from = request.GET.get("from", "").strip()
+    date_to = request.GET.get("to", "").strip()
+    for value, lookup in ((date_from, "created_at__date__gte"),
+                          (date_to, "created_at__date__lte")):
+        if value:
+            try:
+                parsed = datetime.strptime(value, "%Y-%m-%d").date()
+            except ValueError:
+                return None, JsonResponse(
+                    {"error": "date must be YYYY-MM-DD"}, status=400)
+            qs = qs.filter(**{lookup: parsed})
+    locality = request.GET.get("locality", "").strip()
+    if locality:
+        qs = (qs.filter(locality_id=locality) if locality.isdigit()
+              else qs.filter(locality__slug=locality))
+    service = request.GET.get("service", "").strip()
+    if service:
+        qs = (qs.filter(service_id=service) if service.isdigit()
+              else qs.filter(service__slug=service))
+    category = request.GET.get("category", "").strip()
+    if category:
+        qs = (qs.filter(service__category_id=category) if category.isdigit()
+              else qs.filter(service__category__slug=category))
+    status = request.GET.get("status", "").strip()
+    if status:
+        qs = qs.filter(status=status)
+    return qs, None
+
+
+@require_GET
+def admin_reports(request):
+    _, err = require_perm(request, "reports")
+    if err:
+        return err
+    qs, err = _report_qs(request)
+    if err:
+        return err
+    by_status = dict(qs.values("status").annotate(n=Count("id"))
+                     .values_list("status", "n"))
+    agg = qs.filter(status="completed").aggregate(
+        amount=Sum("final_amount"), commission=Sum("commission_amount"),
+        worker=Sum("worker_earning"))
+    return JsonResponse({
+        "summary": {
+            "bookings": qs.count(),
+            "by_status": by_status,
+            "completed_amount": f"{agg['amount'] or 0:.2f}",
+            "commission": f"{agg['commission'] or 0:.2f}",
+            "worker_earnings": f"{agg['worker'] or 0:.2f}",
+        },
+        "results": [_booking_json(b) for b in qs[:500]],
+        "localities": [_locality_json(loc) for loc in
+                       Locality.objects.all().order_by("city", "name")[:300]],
+        "services": [_service_admin_json(s) for s in
+                     Service.objects.select_related("category")
+                     .order_by("category__name", "name")[:300]],
+        "categories": [_category_json(c) for c in
+                       ServiceCategory.objects.all()
+                       .order_by("sort_order", "name")],
+    })
+
+
+@require_GET
+def admin_reports_csv(request):
+    user, err = require_perm(request, "reports")
+    if err:
+        return err
+    qs, err = _report_qs(request)
+    if err:
+        return err
+    resp = HttpResponse(content_type="text/csv")
+    resp["Content-Disposition"] = 'attachment; filename="nammawork-report.csv"'
+    w = csv.writer(resp)
+    w.writerow(["booking_ref", "date", "status", "customer", "customer_phone",
+                "worker", "service", "category", "area", "amount",
+                "payment_method", "payment_status", "commission",
+                "worker_earning"])
+    for b in qs[:5000]:
+        w.writerow([b.ref_code, b.created_at.date().isoformat(), b.status,
+                    b.customer_name, b.customer_phone,
+                    b.provider.display_name if b.provider_id else "",
+                    b.service.name if b.service_id else "",
+                    b.service.category.name if b.service_id and b.service.category_id else "",
+                    b.locality.name if b.locality_id else "",
+                    b.final_amount or "", b.payment_method, b.payment_status,
+                    b.commission_amount or "", b.worker_earning or ""])
+    audit(user, "report_export_csv", "report", "", request.GET.urlencode())
+    return resp
+
+
+# ---------------------------------------------------------------- team
+def _team_json(u):
+    row = _two_factor_row(u)
+    return {"id": u.id, "username": u.username, "email": u.email,
+            "role": role_of(u), "is_active": u.is_active,
+            "is_superuser": u.is_superuser,
+            "two_factor_enabled": bool(row and row.enabled)}
+
+
+@require_GET
+def admin_team(request):
+    _, err = require_perm(request, "team")
+    if err:
+        return err
+    users = User.objects.filter(is_staff=True).order_by("username")
+    return JsonResponse({"results": [_team_json(u) for u in users],
+                         "roles": [r[0] for r in AdminRole.ROLE_CHOICES]})
+
+
+@csrf_exempt
+@require_POST
+def admin_team_create(request):
+    user, err = require_perm(request, "team")
+    if err:
+        return err
+    data = _body(request)
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    role = str(data.get("role", "support")).strip()
+    email = str(data.get("email", "")).strip()
+    if not username or len(password) < 8:
+        return JsonResponse(
+            {"error": "username and password (8+ characters) required"},
+            status=400)
+    if role not in dict(AdminRole.ROLE_CHOICES):
+        return JsonResponse({"error": "invalid role"}, status=400)
+    if User.objects.filter(username=username).exists():
+        return JsonResponse({"error": "username already taken"}, status=400)
+    member = User.objects.create_user(username=username, password=password,
+                                      email=email, is_staff=True)
+    AdminRole.objects.create(user=member, role=role)
+    audit(user, "team_create", "team", member.id, f"{username} role={role}")
+    return JsonResponse({"ok": True, "member": _team_json(member)}, status=201)
+
+
+@csrf_exempt
+@require_POST
+def admin_team_action(request, pk):
+    user, err = require_perm(request, "team")
+    if err:
+        return err
+    member = User.objects.filter(pk=pk, is_staff=True).first()
+    if member is None:
+        return JsonResponse({"error": "team member not found"}, status=404)
+    data = _body(request)
+    action = str(data.get("action", ""))
+    if action == "role":
+        if member.is_superuser:
+            return JsonResponse(
+                {"error": "owner (superuser) role cannot be changed"},
+                status=400)
+        role = str(data.get("role", "")).strip()
+        if role not in dict(AdminRole.ROLE_CHOICES):
+            return JsonResponse({"error": "invalid role"}, status=400)
+        AdminRole.objects.update_or_create(user=member, defaults={"role": role})
+        audit(user, "team_role", "team", member.id,
+              f"{member.username} role={role}")
+    elif action in ("deactivate", "reactivate"):
+        if member.is_superuser and action == "deactivate":
+            return JsonResponse(
+                {"error": "owner account cannot be deactivated here"},
+                status=400)
+        if member.id == user.id:
+            return JsonResponse({"error": "you cannot deactivate yourself"},
+                                status=400)
+        member.is_active = action == "reactivate"
+        member.save(update_fields=["is_active"])
+        audit(user, f"team_{action}", "team", member.id, member.username)
+    else:
+        return JsonResponse({"error": "unknown action"}, status=400)
+    return JsonResponse({"ok": True, "member": _team_json(member)})
+
+
+# ---------------------------------------------------------------- audit log
+@require_GET
+def admin_audit_log(request):
+    _, err = require_perm(request, "audit")
+    if err:
+        return err
+    q = request.GET.get("q", "").strip()
+    qs = AdminAuditLog.objects.all()
+    if q:
+        qs = qs.filter(Q(action__icontains=q) | Q(actor_name__icontains=q)
+                       | Q(target_id__icontains=q) | Q(details__icontains=q))
+    return JsonResponse({"results": [{
+        "id": log.id, "actor": log.actor_name, "action": log.action,
+        "target_type": log.target_type, "target_id": log.target_id,
+        "details": log.details, "created_at": log.created_at.isoformat(),
+    } for log in qs[:200]]})

@@ -181,7 +181,8 @@ def localities(request):
 @require_GET
 def providers(request):
     """Customer search. Only approved + available professionals are public."""
-    qs = (ProviderProfile.objects.filter(is_approved=True, is_available=True)
+    qs = (ProviderProfile.objects.filter(is_approved=True, is_available=True,
+                                         is_suspended=False)
           .prefetch_related("areas", "offered_services__service__category")
           .order_by("-is_featured", "-rating_avg", "display_name"))
     category = request.GET.get("category", "").strip()
@@ -199,7 +200,8 @@ def providers(request):
 
 @require_GET
 def provider_detail(request, pk):
-    p = (ProviderProfile.objects.filter(pk=pk, is_approved=True, is_available=True)
+    p = (ProviderProfile.objects.filter(pk=pk, is_approved=True, is_available=True,
+                                        is_suspended=False)
          .prefetch_related("areas", "offered_services__service__category").first())
     if p is None:
         return JsonResponse({"error": "professional not found"}, status=404)
@@ -222,8 +224,15 @@ def booking_create(request):
             {"error": "customer_name, valid customer_phone and provider_id required"},
             status=400)
 
+    blocked = CustomerProfile.objects.filter(
+        phone__endswith=phone[-10:], is_blocked=True).exists()
+    if blocked:
+        return JsonResponse(
+            {"error": "Your account is blocked. Contact NammaWork support."},
+            status=403)
     provider = ProviderProfile.objects.filter(
-        pk=provider_id, is_approved=True, is_available=True).first()
+        pk=provider_id, is_approved=True, is_available=True,
+        is_suspended=False).first()
     if provider is None:
         return JsonResponse({"error": "professional not available"}, status=404)
 
@@ -478,6 +487,12 @@ def provider_availability(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
     want_online = bool(data.get("online"))
+    if want_online and profile.is_suspended:
+        profile.is_available = False
+        profile.save(update_fields=["is_available"])
+        return JsonResponse(
+            {"error": "Your account is suspended. Contact NammaWork support.",
+             "online": False, "status": "offline"}, status=403)
     if want_online and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
         profile.is_available = False
         profile.save(update_fields=["is_available"])
@@ -549,6 +564,10 @@ def provider_booking_status(request, ref):
             and booking.payment_status != "paid":
         return JsonResponse(
             {"error": "Customer online payment is not done yet. Complete after payment."},
+            status=403)
+    if new_status == "accepted" and profile.is_suspended:
+        return JsonResponse(
+            {"error": "Your account is suspended. Contact NammaWork support."},
             status=403)
     if new_status == "accepted" and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
         return JsonResponse(
@@ -627,10 +646,10 @@ def ai_call_create(request):
 @require_GET
 def admin_ai_calls(request):
     """Team/admin: AI call notes, newest first, overdue flagged."""
-    if not request.user.is_authenticated:
-        return JsonResponse({"error": "login required"}, status=401)
-    if not request.user.is_staff:
-        return JsonResponse({"error": "staff access required"}, status=403)
+    from .admin_api import require_perm
+    _, err = require_perm(request, "support")
+    if err:
+        return err
     qs = AICallNote.objects.select_related("assigned_to").order_by("-created_at")
     status = request.GET.get("status", "").strip()
     if status:
@@ -649,10 +668,10 @@ def admin_ai_calls(request):
 @require_GET
 def admin_stats(request):
     """Admin website dashboard numbers. Staff/team only."""
-    if not request.user.is_authenticated:
-        return JsonResponse({"error": "login required"}, status=401)
-    if not request.user.is_staff:
-        return JsonResponse({"error": "staff access required"}, status=403)
+    from .admin_api import require_perm
+    _, err = require_perm(request, "dashboard")
+    if err:
+        return err
     by_status = dict(Booking.objects.values("status")
                      .annotate(n=Count("id")).values_list("status", "n"))
     return JsonResponse({
@@ -764,6 +783,10 @@ def customer_otp_login(request):
         return JsonResponse({"error": "OTP verification failed. Please try again."}, status=401)
     name = str(data.get("name", "")).strip()
     profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is not None and profile.is_blocked:
+        return JsonResponse(
+            {"error": "Your account is blocked. Contact NammaWork support."},
+            status=403)
     if profile is None:
         from django.contrib.auth.models import User
         from django.utils.crypto import get_random_string
@@ -909,6 +932,10 @@ def customer_direct_login(request):
     if not name:
         return JsonResponse({"error": "enter your name"}, status=400)
     profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is not None and profile.is_blocked:
+        return JsonResponse(
+            {"error": "Your account is blocked. Contact NammaWork support."},
+            status=403)
     if profile is None:
         from django.contrib.auth.models import User
         from django.utils.crypto import get_random_string

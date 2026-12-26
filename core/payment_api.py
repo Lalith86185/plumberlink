@@ -11,7 +11,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .admin_api import staff_user
+from .admin_api import audit, require_perm
 from .api import _require_provider
 from .models import Booking, PaymentTransaction, PayoutRequest, WalletEntry
 from .payments import (MIN_PAYOUT, WALLET_DUE_LIMIT, commission_percent,
@@ -125,14 +125,17 @@ def provider_earnings_detail(request):
     })
 
 
-def _staff(request):
-    return staff_user(request) is not None
+def _finance_user(request):
+    """Finance-role (or owner) user, else None. Sets request._finance_err."""
+    user, err = require_perm(request, "finance")
+    request._finance_err = err
+    return user
 
 
 @require_GET
 def admin_finance(request):
-    if not _staff(request):
-        return JsonResponse({"error": "staff only"}, status=403)
+    if _finance_user(request) is None:
+        return request._finance_err
     txns = PaymentTransaction.objects.select_related("booking", "provider")[:200]
     payouts = PayoutRequest.objects.select_related("provider")[:200]
     dues = (WalletEntry.objects.values("provider_id", "provider__display_name")
@@ -153,15 +156,41 @@ def admin_finance(request):
                      "amount": str(p.amount), "status": p.status, "utr": p.utr,
                      "upi_id": p.upi_id} for p in payouts],
         "refunds": [{"order_id": t.order_id, "amount": str(t.amount),
-                     "booking": t.booking.ref_code if t.booking else None}
+                     "status": t.status, "note": t.note,
+                     "worker": t.provider.display_name if t.provider else None,
+                     "booking": t.booking.ref_code if t.booking else None,
+                     "date": t.created_at.isoformat()}
                     for t in txns if t.purpose == "refund"],
+        "failed_payments": [{"order_id": t.order_id, "purpose": t.purpose,
+                             "amount": str(t.amount), "status": t.status,
+                             "booking": t.booking.ref_code if t.booking else None,
+                             "worker": t.provider.display_name if t.provider else None,
+                             "date": t.created_at.isoformat()}
+                            for t in txns if t.status == "failed"],
+        "failed_transfers": [{"id": p.pk, "worker": p.provider.display_name,
+                              "amount": str(p.amount), "status": p.status,
+                              "upi_id": p.upi_id, "note": p.note,
+                              "date": p.created_at.isoformat()}
+                             for p in payouts if p.status == "rejected"],
+        "summary": {
+            "customer_payments_total": str(PaymentTransaction.objects.filter(
+                purpose="online_job", status="paid").aggregate(
+                t=Sum("amount"))["t"] or 0),
+            "payouts_paid_total": str(PayoutRequest.objects.filter(
+                status="paid").aggregate(t=Sum("amount"))["t"] or 0),
+            "refunds_total": str(PaymentTransaction.objects.filter(
+                purpose="refund").aggregate(t=Sum("amount"))["t"] or 0),
+            "failed_payments_count": PaymentTransaction.objects.filter(
+                status="failed").count(),
+        },
     })
 
 
 @require_GET
 def admin_finance_csv(request):
-    if not _staff(request):
-        return JsonResponse({"error": "staff only"}, status=403)
+    user = _finance_user(request)
+    if user is None:
+        return request._finance_err
     resp = HttpResponse(content_type="text/csv")
     resp["Content-Disposition"] = 'attachment; filename="nammawork-finance.csv"'
     w = csv.writer(resp)
@@ -177,14 +206,16 @@ def admin_finance_csv(request):
     for p in PayoutRequest.objects.select_related("provider").all():
         w.writerow(["payout", p.pk, p.provider.display_name, p.amount,
                     p.status, p.utr, p.created_at.isoformat()])
+    audit(user, "finance_export_csv", "finance", "", "")
     return resp
 
 
 @csrf_exempt
 @require_POST
 def admin_payout_decide(request, pk):
-    if not _staff(request):
-        return JsonResponse({"error": "staff only"}, status=403)
+    user = _finance_user(request)
+    if user is None:
+        return request._finance_err
     data = _body(request)
     action = str(data.get("action", ""))
     with transaction.atomic():
@@ -206,14 +237,17 @@ def admin_payout_decide(request, pk):
         else:
             return JsonResponse({"error": "action must be paid or rejected"}, status=400)
         payout.save(update_fields=["status", "utr", "note", "updated_at"])
+    audit(user, f"payout_{payout.status}", "payout", payout.pk,
+          f"{payout.provider.display_name} ₹{payout.amount} UTR={payout.utr}")
     return JsonResponse({"id": payout.pk, "status": payout.status, "utr": payout.utr})
 
 
 @csrf_exempt
 @require_POST
 def admin_refund(request, ref):
-    if not _staff(request):
-        return JsonResponse({"error": "staff only"}, status=403)
+    user = _finance_user(request)
+    if user is None:
+        return request._finance_err
     data = _body(request)
     reason = str(data.get("reason", "")).strip()
     if not reason:
@@ -235,6 +269,8 @@ def admin_refund(request, ref):
             provider=b.provider, booking=b, entry_type="refund_reversal",
             amount=-(b.worker_earning or 0),
             note=f"Refund reversal for {b.ref_code}: {reason}"[:200])
+    audit(user, "refund", "booking", b.ref_code,
+          f"₹{txn.amount}: {reason}")
     return JsonResponse({"order_id": txn.order_id, "status": "refunded",
                          "test_mode": txn.is_test})
 
@@ -242,8 +278,9 @@ def admin_refund(request, ref):
 @csrf_exempt
 @require_POST
 def admin_correction(request):
-    if not _staff(request):
-        return JsonResponse({"error": "staff only"}, status=403)
+    user = _finance_user(request)
+    if user is None:
+        return request._finance_err
     data = _body(request)
     reason = str(data.get("reason", "")).strip()
     if not reason:
@@ -258,7 +295,9 @@ def admin_correction(request):
         return JsonResponse({"error": "worker not found"}, status=404)
     entry = WalletEntry.objects.create(
         provider=profile, entry_type="correction", amount=amount,
-        note=f"Correction by {staff_user(request).username}: {reason}"[:200])
+        note=f"Correction by {user.username}: {reason}"[:200])
+    audit(user, "correction", "worker", profile.id,
+          f"{profile.display_name} ₹{amount}: {reason}")
     return JsonResponse({"entry_id": entry.pk, "amount": str(amount),
                          "wallet_balance": str(wallet_balance(profile))})
 

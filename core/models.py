@@ -154,7 +154,14 @@ class ProviderProfile(models.Model):
     work_photo_3 = models.ImageField(upload_to="work/", blank=True, null=True)
     pan_last4 = models.CharField(max_length=4, blank=True)
     pan_verified = models.BooleanField(default=False)
+    pan_verified_at = models.DateTimeField(null=True, blank=True)
+    pan_reference = models.CharField(max_length=120, blank=True)
+    pan_rejection_reason = models.CharField(max_length=255, blank=True)
     bank_verified = models.BooleanField(default=False)
+    bank_verified_at = models.DateTimeField(null=True, blank=True)
+    bank_reference = models.CharField(max_length=120, blank=True)
+    bank_rejection_reason = models.CharField(max_length=255, blank=True)
+    aadhaar_rejection_reason = models.CharField(max_length=255, blank=True)
     bank_ifsc = models.CharField(max_length=11, blank=True)
     bank_holder_name = models.CharField(max_length=120, blank=True)
     upi_id = models.CharField(max_length=80, blank=True, help_text="For payouts")
@@ -181,6 +188,11 @@ class ProviderProfile(models.Model):
 
     is_available = models.BooleanField(default=True, help_text="Master on/off switch for new bookings")
     is_approved = models.BooleanField(default=False, help_text="Admin approval — unapproved profiles are hidden")
+    rejection_reason = models.CharField(max_length=255, blank=True,
+                                        help_text="Why admin rejected/hid this worker")
+    is_suspended = models.BooleanField(default=False,
+                                       help_text="Suspended by admin — hidden, cannot go online or accept jobs")
+    suspension_reason = models.CharField(max_length=255, blank=True)
     is_featured = models.BooleanField(default=False, help_text="Pinned to the top of listings")
     is_demo = models.BooleanField(default=False, help_text="Sample data — clearly badged in the UI")
 
@@ -205,7 +217,7 @@ class ProviderProfile(models.Model):
 
     @property
     def is_listed(self) -> bool:
-        return self.is_approved and self.is_available
+        return self.is_approved and self.is_available and not self.is_suspended
 
     @property
     def categories(self):
@@ -336,6 +348,9 @@ class CustomerProfile(models.Model):
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="customer_profile")
     phone = models.CharField(max_length=20, unique=True)
+    is_blocked = models.BooleanField(default=False,
+                                     help_text="Blocked by admin for misuse — cannot login or book")
+    block_reason = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -608,3 +623,113 @@ class Notification(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     class Meta:
         ordering = ["-created_at"]
+
+
+class Complaint(models.Model):
+    """Customer/worker complaint ticket handled by admin/support."""
+    STATUS_OPEN = "open"
+    STATUS_IN_PROGRESS = "in_progress"
+    STATUS_RESOLVED = "resolved"
+    STATUS_CHOICES = [(STATUS_OPEN, "Open"), (STATUS_IN_PROGRESS, "In progress"),
+                      (STATUS_RESOLVED, "Resolved")]
+
+    booking = models.ForeignKey(Booking, on_delete=models.SET_NULL, null=True,
+                                blank=True, related_name="complaints")
+    provider = models.ForeignKey(ProviderProfile, on_delete=models.SET_NULL,
+                                 null=True, blank=True, related_name="complaints")
+    customer_name = models.CharField(max_length=120, blank=True)
+    customer_phone = models.CharField(max_length=20, blank=True, db_index=True)
+    category = models.CharField(max_length=60, blank=True,
+                                help_text="e.g. late, rude, price, quality, misuse")
+    message = models.TextField()
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES,
+                              default=STATUS_OPEN)
+    assigned_to = models.ForeignKey(User, on_delete=models.SET_NULL, null=True,
+                                    blank=True, related_name="complaints")
+    resolution = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "-created_at"],
+                                name="complaint_status_idx")]
+
+    def __str__(self):
+        return f"Complaint #{self.pk} ({self.status}) {self.customer_phone}"
+
+
+class NotificationLog(models.Model):
+    """Every admin notification send attempt, honest about delivery.
+
+    App channel creates real Notification rows (status sent_app).
+    SMS/WhatsApp have no provider configured yet, so those rows stay
+    status=not_configured and must never be shown as sent.
+    """
+    CHANNEL_CHOICES = [("app", "App"), ("sms", "SMS"), ("whatsapp", "WhatsApp")]
+    STATUS_CHOICES = [("sent_app", "Sent in app"),
+                      ("not_configured", "Not sent — provider not configured"),
+                      ("failed", "Failed")]
+
+    channel = models.CharField(max_length=10, choices=CHANNEL_CHOICES)
+    audience = models.CharField(max_length=30,
+                                help_text="worker / customer / all_workers / all_customers")
+    target = models.CharField(max_length=120, blank=True,
+                              help_text="Worker name/id or customer phone, if single")
+    title = models.CharField(max_length=160)
+    body = models.CharField(max_length=500, blank=True)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES)
+    detail = models.CharField(max_length=255, blank=True)
+    sent_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True,
+                                blank=True, related_name="notification_logs")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class AdminRole(models.Model):
+    """Team role for a staff user. Superuser is owner implicitly."""
+    ROLE_OWNER = "owner"
+    ROLE_VERIFIER = "verifier"
+    ROLE_SUPPORT = "support"
+    ROLE_FINANCE = "finance"
+    ROLE_CHOICES = [(ROLE_OWNER, "Owner"), (ROLE_VERIFIER, "Verifier"),
+                    (ROLE_SUPPORT, "Support"), (ROLE_FINANCE, "Finance")]
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE,
+                                related_name="admin_role")
+    role = models.CharField(max_length=12, choices=ROLE_CHOICES,
+                            default=ROLE_SUPPORT)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.username}: {self.role}"
+
+
+class AdminTwoFactor(models.Model):
+    """TOTP two-factor login for a staff user. Secret stored encrypted."""
+    user = models.OneToOneField(User, on_delete=models.CASCADE,
+                                related_name="admin_two_factor")
+    secret_encrypted = models.CharField(max_length=512, blank=True)
+    enabled = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class AdminAuditLog(models.Model):
+    """Who approved / edited / paid what, for owner review."""
+    actor = models.ForeignKey(User, on_delete=models.SET_NULL, null=True,
+                              blank=True, related_name="admin_audit_logs")
+    actor_name = models.CharField(max_length=120, blank=True)
+    action = models.CharField(max_length=60, db_index=True)
+    target_type = models.CharField(max_length=40, blank=True)
+    target_id = models.CharField(max_length=60, blank=True)
+    details = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["action", "-created_at"],
+                                name="audit_action_idx")]
