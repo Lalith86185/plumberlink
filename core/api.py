@@ -373,9 +373,10 @@ def provider_register(request):
         work_photo_1=request.FILES.get("work_photo_1"),
         work_photo_2=request.FILES.get("work_photo_2"),
         work_photo_3=request.FILES.get("work_photo_3"),
-        pan_last4=re.sub(r"\D", "", str(data.get("pan_last4", "")))[-4:],
+        pan_last4=re.sub(r"[^A-Za-z0-9]", "", str(data.get("pan", data.get("pan_last4", ""))))[-4:].upper(),
         upi_id=str(data.get("upi_id", ""))[:80],
-        bank_account_last4=re.sub(r"\D", "", str(data.get("bank_account_last4", "")))[-4:],
+        bank_account_last4=re.sub(r"\D", "", str(data.get("bank_account_number", data.get("bank_account_last4", ""))))[-4:],
+        bank_ifsc=re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", "")))[:11].upper(),
         address=str(data.get("address", ""))[:255],
         date_of_birth=(data.get("date_of_birth") or None))
     # Offer every active service under the chosen work categories to start;
