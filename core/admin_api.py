@@ -1,7 +1,7 @@
 """Admin website API — separate static admin site (nammaworkadmin).
 
 Staff-only, role-based (owner / verifier / support / finance; superuser
-is owner). Login returns a signed Bearer token (12 hours) because the
+is owner). Login returns a signed Bearer token (30 days, owner chose remember-me) because the
 admin site is on a different domain than this API, so session cookies
 are blocked cross-site (same reason as the worker site). Optional TOTP
 two-factor login per staff user. Every important action is audit-logged.
@@ -36,7 +36,7 @@ from .models import (AdminAuditLog, AdminRole, AdminTwoFactor, AICallNote,
 from .payments import wallet_balance
 
 TOKEN_SALT = "nammawork-admin"
-TOKEN_MAX_AGE = 60 * 60 * 12  # 12 hours
+TOKEN_MAX_AGE = 60 * 60 * 24 * 30  # 30 days (remember me)
 
 # ---------------------------------------------------------------- roles
 ALL_PERMISSIONS = ["dashboard", "workers", "bookings", "customers",
