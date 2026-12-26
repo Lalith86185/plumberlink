@@ -124,7 +124,7 @@ def verify_payment(request):
 @csrf_exempt
 @require_POST
 def create_dues_order(request):
-    """Worker pays commission dues via Razorpay. Minimum dues ₹100 to pay."""
+    """Worker pays commission dues via Razorpay, any amount up to full dues."""
     profile, err = _require_provider(request)
     if err:
         return err
@@ -132,9 +132,19 @@ def create_dues_order(request):
     balance = wallet_balance(profile)
     if balance >= 0:
         return JsonResponse({"error": "No dues to pay"}, status=400)
-    amount = money(-balance)
-    if amount < 100:
-        return JsonResponse({"error": f"Dues are ₹{amount}. Pay when dues reach ₹100 minimum."}, status=400)
+    due = money(-balance)
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    try:
+        amount = money(data.get("amount") or due)
+    except Exception:
+        return JsonResponse({"error": "Enter valid amount"}, status=400)
+    if amount < 1:
+        return JsonResponse({"error": "Minimum payment is ₹1"}, status=400)
+    if amount > due:
+        amount = due
     if not configured():
         return JsonResponse({"error": "Razorpay keys not configured on server yet"}, status=503)
     txn = PaymentTransaction.objects.filter(

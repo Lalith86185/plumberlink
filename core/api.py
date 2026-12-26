@@ -476,7 +476,13 @@ def provider_availability(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
-    profile.is_available = bool(data.get("online"))
+    want_online = bool(data.get("online"))
+    if want_online and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
+        profile.is_available = False
+        profile.save(update_fields=["is_available"])
+        return JsonResponse({"error": "Commission due is more than ₹100. Pay dues to go online.",
+                             "online": False, "status": "offline"}, status=403)
+    profile.is_available = want_online
     profile.save(update_fields=["is_available"])
     return JsonResponse({"online": profile.is_available,
                          "status": "online" if profile.is_available else "offline"})
@@ -543,7 +549,7 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": "Customer online payment is not done yet. Complete after payment."},
             status=403)
-    if new_status == "accepted" and _wallet_balance(profile) <= -WALLET_DUE_LIMIT:
+    if new_status == "accepted" and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
         return JsonResponse(
             {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
             status=403)
