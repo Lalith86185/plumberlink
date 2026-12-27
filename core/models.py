@@ -307,6 +307,9 @@ class Booking(models.Model):
     # 4-digit start code shown only to the customer when the worker taps
     # "Reached location"; worker enters it to start the service.
     start_code = models.CharField(max_length=4, blank=True, default="")
+    # Price shown on the problem card the customer tapped (e.g. Bathroom
+    # fitting ₹479). Authoritative service charge for this booking.
+    quoted_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     provider_notes = models.TextField(blank=True)
     final_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True,
                                        help_text="Amount the customer paid (filled at completion)")

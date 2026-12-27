@@ -30,6 +30,57 @@ from .ratelimit import rate_limited
 
 MAX_PAGE_SIZE = 50
 
+# Problem-card prices shown to customers. Server copy is authoritative:
+# booking charge = tapped problem price, not the first catalog service.
+PROBLEM_PRICES = {
+    "Tap leaking": 129,
+    "Pipe blockage": 199,
+    "Flush not working": 199,
+    "Bathroom fitting": 479,
+    "Kitchen sink block": 199,
+    "Water heater / geyser": 299,
+    "New tap installation": 129,
+    "Motor / pump problem": 299,
+    "Fan not working": 149,
+    "Light / switch problem": 79,
+    "Power cut in home": 149,
+    "MCB tripping": 149,
+    "Wiring problem": 269,
+    "Inverter / battery": 299,
+    "New fan installation": 99,
+    "Door bell problem": 99,
+    "Door repair": 99,
+    "Furniture repair": 199,
+    "Wardrobe work": 849,
+    "Bed repair": 299,
+    "New furniture": 849,
+    "Lock fitting": 149,
+    "Window repair": 199,
+    "AC not cooling": 399,
+    "AC service / cleaning": 680,
+    "AC water leaking": 399,
+    "AC noise problem": 399,
+    "AC installation": 1360,
+    "AC gas refill": 2800,
+    "Full home cleaning": 2499,
+    "Bathroom cleaning": 479,
+    "Kitchen cleaning": 599,
+    "Sofa cleaning": 499,
+    "Water tank cleaning": 499,
+    "Washing machine repair": 199,
+    "Fridge repair": 199,
+    "TV repair": 299,
+    "Microwave repair": 199,
+    "RO / water purifier": 299,
+    "CCTV installation": 499,
+    "Camera not working": 299,
+    "DVR / recording problem": 399,
+    "Full home painting": 4999,
+    "One room painting": 1499,
+    "Wall putty / patch work": 499,
+    "Waterproofing": 999,
+}
+
 # Valid booking status moves a professional may make (happy path + reject).
 PRO_TRANSITIONS = {
     Booking.STATUS_REQUESTED: {Booking.STATUS_ACCEPTED, Booking.STATUS_REJECTED},
@@ -196,7 +247,7 @@ def _booking_json(b, include_start_code=False):
         "worker_location_updated_at": b.provider.location_updated_at.isoformat() if b.provider.location_updated_at else None,
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
-        "service_charge": str(b.service.base_price) if b.service and b.service.base_price else None,
+        "service_charge": str(b.quoted_amount or (b.service.base_price if b.service else None) or "") or None,
         "final_amount": str(b.final_amount) if b.final_amount else None,
         "payment_method": b.payment_method, "payment_status": b.payment_status,
         "commission_percent": str(b.commission_percent) if b.commission_percent else None,
@@ -373,6 +424,8 @@ def booking_create(request):
             preferred_time=str(data.get("preferred_time", ""))[:40],
             preferred_date=(data.get("preferred_date") or None),
             notes=str(data.get("notes", ""))[:1000],
+            quoted_amount=(PROBLEM_PRICES.get(str(data.get("problem", "")).strip())
+                           or PROBLEM_PRICES.get(str(data.get("notes", "")).strip().split(" — ")[0])),
             customer=request.user if request.user.is_authenticated else None,
         )
     except Exception:

@@ -96,7 +96,7 @@ def money(v):
 
 def settle_amounts(booking):
     """Service charge only; materials carry no commission."""
-    amount = booking.final_amount or (
+    amount = booking.final_amount or booking.quoted_amount or (
         booking.service.base_price if booking.service and booking.service.base_price
         else Decimal("0"))
     amount = money(amount)
