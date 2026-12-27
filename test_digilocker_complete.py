@@ -26,3 +26,35 @@ assert r.status_code==201
 p=ProviderProfile.objects.get(phone="9876543210")
 assert not p.is_approved and p.aadhaar_verified and p.aadhaar_last4=="9012" and p.pan_verified and p.pan_last4=="234F" and p.digilocker_reference=="sess1"
 print("PASS pending worker",p.id,p.display_name)
+
+# --- Scenario 2: Sandbox status succeeded but every document fetch fails /
+# payload shape differs -> still DigiLocker-verified, reference stored.
+def fake_get2(key,token,path):
+    if path.endswith("/status"): return {"data":{"status":"succeeded"}}
+    raise Exception("document fetch failed")
+with patch.object(api,"_sandbox_token",return_value=("key_live_x","tok",None)), patch.object(api,"_sandbox_get",side_effect=fake_get2):
+    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess2","phone":"9876543211","display_name":"Worker Two","work":["electrician"],"aadhaar_last4":"5999"}',content_type="application/json")
+print(r.status_code,r.content.decode())
+assert r.status_code==201
+p2=ProviderProfile.objects.get(phone="9876543211")
+assert p2.aadhaar_verified and p2.aadhaar_verification_method=="digilocker" and p2.aadhaar_verified_at and p2.digilocker_reference=="sess2" and p2.aadhaar_last4=="5999" and not p2.pan_verified
+
+# --- Scenario 3: pending status must NOT verify (never fake)
+def fake_get3(key,token,path):
+    return {"data":{"status":"pending"}}
+with patch.object(api,"_sandbox_token",return_value=("key_live_x","tok",None)), patch.object(api,"_sandbox_get",side_effect=fake_get3):
+    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess3","phone":"9876543212","display_name":"Worker Three","work":["electrician"]}',content_type="application/json")
+assert r.status_code==409, r.content
+assert not ProviderProfile.objects.filter(phone="9876543212",aadhaar_verified=True).exists()
+
+# --- Scenario 4: legacy row (reference+last4, not verified) repaired in admin JSON;
+# rejected row with reference must NOT be re-verified.
+from core import admin_api
+p2.aadhaar_verified=False; p2.aadhaar_verified_at=None; p2.save()
+wj=admin_api._worker_json(p2)
+assert wj["digilocker_reference"]=="sess2" and wj["aadhaar_verified"] and wj["aadhaar_verification_method"]=="digilocker" and wj["aadhaar_verified_at"] and wj["kyc"]["aadhaar"]["verified"] and wj["kyc"]["aadhaar"]["reference"]=="sess2" and wj["kyc"]["aadhaar"]["method"]=="digilocker", wj["kyc"]["aadhaar"]
+p2.refresh_from_db(); assert p2.aadhaar_verified
+p2.aadhaar_verified=False; p2.aadhaar_rejection_reason="admin rejected"; p2.save()
+wj=admin_api._worker_json(p2)
+assert not wj["aadhaar_verified"], "rejected worker must stay unverified"
+print("PASS success-without-docs verified, pending not verified, legacy repair, rejected stays")

@@ -848,6 +848,7 @@ def digilocker_complete(request):
     if not any(x in status for x in ("success","succeed","complete","verified")):
         return JsonResponse({"error":"DigiLocker not completed yet","status":status or "pending"},status=409)
     kyc={}
+    _extract_kyc(st,kyc)  # best-effort last-4 from status payload shape
     fetched=[]
     for path,label in ((f"/kyc/digilocker/sessions/{sid}/documents/aadhaar","aadhaar"),
                        (f"/kyc/digilocker/sessions/{sid}/documents/pan","pan"),
@@ -890,10 +891,15 @@ def digilocker_complete(request):
     if kyc.get("aadhaar_last4"): profile.aadhaar_last4=kyc["aadhaar_last4"]
     elif data.get("aadhaar_last4"):
         profile.aadhaar_last4=re.sub(r"\D","",str(data["aadhaar_last4"]))[-4:]
-    if "aadhaar" in fetched or kyc.get("aadhaar_last4"):
-        profile.aadhaar_verified=True
-        profile.aadhaar_verification_method="digilocker"
+    # Sandbox status already confirmed success above: that IS the
+    # DigiLocker verification, even if document fetch/payload shape
+    # differs (last-4 extraction stays best-effort). Never set this
+    # without the success status check.
+    if not profile.aadhaar_verified:
         profile.aadhaar_verified_at=now
+    profile.aadhaar_verified=True
+    profile.aadhaar_verification_method="digilocker"
+    profile.aadhaar_rejection_reason=""
     if kyc.get("pan_last4"): profile.pan_last4=kyc["pan_last4"]
     if "pan" in fetched or kyc.get("pan_last4"):
         profile.pan_verified=True; profile.pan_verified_at=now
@@ -908,6 +914,9 @@ def digilocker_complete(request):
         "aadhaar_verified":profile.aadhaar_verified,
         "aadhaar_last4":profile.aadhaar_last4,
         "pan_verified":profile.pan_verified,"pan_last4":profile.pan_last4,
+        "digilocker_reference":profile.digilocker_reference,
+        "aadhaar_verification_method":profile.aadhaar_verification_method,
+        "aadhaar_verified_at":profile.aadhaar_verified_at.isoformat() if profile.aadhaar_verified_at else None,
         "message":"Successfully registered. Admin will approve your account. Then login with mobile OTP."},status=201)
 
 

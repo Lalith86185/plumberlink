@@ -377,14 +377,34 @@ def admin_2fa_disable(request):
 
 
 # ---------------------------------------------------------------- JSON
-def _doc_json(verified, masked, verified_at, reference, rejection_reason):
+def _doc_json(verified, masked, verified_at, reference, rejection_reason,
+              method=""):
     return {"verified": bool(verified), "masked": masked or "",
             "verified_at": verified_at.isoformat() if verified_at else None,
             "reference": reference or "",
+            "method": method or "",
             "rejection_reason": rejection_reason or ""}
 
 
+def _repair_digilocker(p):
+    """A real DigiLocker reference is only written by digilocker_complete
+    AFTER Sandbox returned success status. Older rows could hold that
+    reference + last-4 but aadhaar_verified=False when the document
+    fetch failed. Repair those; never touch rejected/manual rows."""
+    ref = (p.digilocker_reference or "").strip()
+    if (p.aadhaar_verified or not ref or ref == "requested"
+            or ref.startswith("ADM-") or p.aadhaar_rejection_reason):
+        return
+    p.aadhaar_verified = True
+    p.aadhaar_verification_method = "digilocker"
+    if not p.aadhaar_verified_at:
+        p.aadhaar_verified_at = p.updated_at or timezone.now()
+    p.save(update_fields=["aadhaar_verified", "aadhaar_verification_method",
+                          "aadhaar_verified_at", "updated_at"])
+
+
 def _worker_json(p):
+    _repair_digilocker(p)
     complaints = getattr(p, "complaints_count_ann", None)
     if complaints is None:
         complaints = p.complaints.count()
@@ -404,6 +424,13 @@ def _worker_json(p):
         "login_photos": [{"id": lp.id, "created_at": lp.created_at.isoformat(),
                           "image": "data:image/jpeg;base64," + lp.image_base64}
                          for lp in p.login_photos.all()[:10]],
+        "digilocker_reference": p.digilocker_reference or "",
+        "aadhaar_verified": p.aadhaar_verified,
+        "aadhaar_verified_at": (p.aadhaar_verified_at.isoformat()
+                                if p.aadhaar_verified_at else None),
+        "aadhaar_verification_method": p.aadhaar_verification_method or "",
+        "aadhaar_last4": p.aadhaar_last4 or "",
+        "pan_last4": p.pan_last4 or "",
         "upi_id": p.upi_id,
         "rating_avg": p.rating_avg,
         "rating_count": p.rating_count,
@@ -423,7 +450,8 @@ def _worker_json(p):
             "aadhaar": _doc_json(p.aadhaar_verified,
                                  ("••••" + p.aadhaar_last4) if p.aadhaar_last4 else "",
                                  p.aadhaar_verified_at, p.digilocker_reference,
-                                 p.aadhaar_rejection_reason),
+                                 p.aadhaar_rejection_reason,
+                                 p.aadhaar_verification_method),
             "pan": _doc_json(p.pan_verified,
                              ("••••" + p.pan_last4) if p.pan_last4 else "",
                              p.pan_verified_at, p.pan_reference,
@@ -440,6 +468,10 @@ def _worker_json(p):
             "pan_last4": p.pan_last4,
             "bank_verified": p.bank_verified,
             "bank_account_last4": p.bank_account_last4,
+            "digilocker_reference": p.digilocker_reference or "",
+            "aadhaar_verified_at": (p.aadhaar_verified_at.isoformat()
+                                    if p.aadhaar_verified_at else None),
+            "aadhaar_verification_method": p.aadhaar_verification_method or "",
             "bank_ifsc": p.bank_ifsc,
             "bank_holder_name": p.bank_holder_name,
         },
@@ -628,8 +660,10 @@ def admin_worker_action(request, pk):
         setattr(profile, at_f, now)
         reference = str(data.get("reference", "")).strip()[:120]
         if ref_f:
+            current = (getattr(profile, ref_f) or "").strip()
             setattr(profile, ref_f, reference or
-                    f"ADM-{now:%Y%m%d}-{profile.id}-{doc.upper()}")
+                    (current if current and current != "requested"
+                     else f"ADM-{now:%Y%m%d}-{profile.id}-{doc.upper()}"))
         if reason_f:
             setattr(profile, reason_f, "")
         if doc == "aadhaar":
