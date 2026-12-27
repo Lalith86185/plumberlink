@@ -109,6 +109,7 @@ urlpatterns = [
     path("api/v1/provider/digilocker/start/", api.digilocker_start, name="api_digilocker_start"),
     path("api/v1/provider/digilocker/status/", api.digilocker_status, name="api_digilocker_status"),
     path("api/v1/provider/login/", api.provider_login, name="api_provider_login"),
+    path("api/v1/provider/check-phone/", api.provider_check_phone, name="api_provider_check_phone"),
     path("api/v1/provider/logout/", api.provider_logout, name="api_provider_logout"),
     path("api/v1/provider/me/", api.provider_me, name="api_provider_me"),
     path("api/v1/provider/location/", api.provider_location, name="api_provider_location"),
