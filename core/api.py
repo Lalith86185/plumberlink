@@ -21,6 +21,7 @@ import re
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -643,6 +644,211 @@ def provider_login_photo(request):
     return JsonResponse({"status": "saved", "id": photo.id,
                          "created_at": photo.created_at.isoformat()})
 
+# --- Worker contact verification (mobile OTP + email OTP) -------------
+# Verified state is carried in a short-lived signed token bound to the
+# exact phone/email; registration re-checks it server-side, so the
+# frontend tick alone can never fake verification.
+def _contact_signer():
+    from django.core.signing import TimestampSigner
+    return TimestampSigner(salt="fastfix-contact-verify")
+
+
+def _make_contact_token(kind, value):
+    return _contact_signer().sign(f"{kind}:{value}")
+
+
+def _check_contact_token(kind, value, token, max_age=1800):
+    from django.core.signing import BadSignature, SignatureExpired
+    if not token:
+        return False
+    try:
+        unsigned = _contact_signer().unsign(str(token), max_age=max_age)
+    except (BadSignature, SignatureExpired):
+        return False
+    return unsigned == f"{kind}:{value}"
+
+
+def _norm_email(value):
+    return str(value or "").strip().lower()[:254]
+
+
+def _duplicate_worker_error(phone, email, exclude_profile_id=None):
+    """Clear duplicate block: one mobile / one email = one worker."""
+    qs = ProviderProfile.objects.all()
+    if exclude_profile_id:
+        qs = qs.exclude(pk=exclude_profile_id)
+    if phone and qs.filter(phone__endswith=phone).exists():
+        return JsonResponse(
+            {"error": "This mobile number is already registered. "
+                      "Please login instead.", "already_registered": True},
+            status=409)
+    if email and (qs.filter(email__iexact=email).exists()
+                  or qs.filter(user__email__iexact=email).exists()):
+        return JsonResponse(
+            {"error": "This email is already registered. "
+                      "Please login instead.", "already_registered": True},
+            status=409)
+    return None
+
+
+def _msg91_verify_token(access_token, phone):
+    """Verify MSG91 widget token server-side, bound to phone.
+    Returns (ok, error_response)."""
+    import os, urllib.request
+    authkey = os.environ.get("MSG91_AUTHKEY", "")
+    if not authkey:
+        return False, JsonResponse(
+            {"error": "OTP server key not configured yet"}, status=503)
+    req = urllib.request.Request(
+        "https://control.msg91.com/api/v5/widget/verifyAccessToken",
+        data=json.dumps({"authkey": authkey,
+                         "access-token": access_token}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read().decode() or "{}")
+    except Exception:
+        return False, JsonResponse(
+            {"error": "OTP verification failed. Try again."}, status=502)
+    if str(result.get("type", "")).lower() != "success":
+        return False, JsonResponse({"error": "OTP not verified"}, status=401)
+
+    def _find_identifier(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k.lower() in ("identifier", "mobile", "mobile_number",
+                                 "message", "phone", "phone_number") and v:
+                    return re.sub(r"\D", "", str(v))[-10:]
+            for v in obj.values():
+                found = _find_identifier(v)
+                if found:
+                    return found
+        return ""
+
+    if _find_identifier(result) != phone:
+        return False, JsonResponse(
+            {"error": "OTP not verified for this mobile number"}, status=401)
+    return True, None
+
+
+@csrf_exempt
+@require_POST
+def provider_verify_phone(request):
+    """Registration mobile Verify button: MSG91 OTP -> signed token."""
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    access_token = str(data.get("access_token", "")).strip()
+    if not re.fullmatch(r"[6-9]\d{9}", phone) or not access_token:
+        return JsonResponse(
+            {"error": "valid mobile number and OTP token required"},
+            status=400)
+    limited = rate_limited(request, "provider_verify_phone", 10, 600,
+                           identifier=phone)
+    if limited:
+        return limited
+    dup = _duplicate_worker_error(phone, "")
+    if dup:
+        return dup
+    ok, err = _msg91_verify_token(access_token, phone)
+    if not ok:
+        return err
+    return JsonResponse({
+        "ok": True, "phone_verified": True,
+        "phone_verification_token": _make_contact_token("phone", phone)})
+
+
+@csrf_exempt
+@require_POST
+def provider_verify_email_send(request):
+    """Registration email Verify button: send 6-digit OTP by email.
+    No SMTP configured -> 503, never fake-verified."""
+    import secrets as _secrets
+    from django.conf import settings
+    from django.core.mail import send_mail
+    from django.core.signing import TimestampSigner
+    from django.core.validators import validate_email
+    from django.contrib.auth.hashers import make_password
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    email = _norm_email(data.get("email"))
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "enter a valid email"}, status=400)
+    limited = rate_limited(request, "provider_verify_email", 5, 600,
+                           identifier=email)
+    if limited:
+        return limited
+    dup = _duplicate_worker_error("", email)
+    if dup:
+        return dup
+    if not getattr(settings, "EMAIL_HOST", ""):
+        return JsonResponse(
+            {"error": "Email verification is not configured yet. "
+                      "Please contact FastFix support.",
+             "email_not_configured": True}, status=503)
+    code = f"{_secrets.randbelow(1000000):06d}"
+    try:
+        send_mail(
+            "FastFix email verification code",
+            f"Your FastFix verification code is {code}. "
+            "It is valid for 10 minutes. Do not share it with anyone.",
+            settings.DEFAULT_FROM_EMAIL, [email], fail_silently=False)
+    except Exception:
+        return JsonResponse(
+            {"error": "Could not send verification email. Try again."},
+            status=502)
+    # Stateless: signed blob carries only the hashed code + email.
+    signer = TimestampSigner(salt="fastfix-email-otp")
+    verification_id = signer.sign(json.dumps(
+        {"email": email, "code_hash": make_password(code)}))
+    return JsonResponse({"ok": True, "verification_id": verification_id,
+                         "message": "Verification code sent to your email."})
+
+
+@csrf_exempt
+@require_POST
+def provider_verify_email_confirm(request):
+    """Confirm email OTP code -> signed email-verification token."""
+    from django.contrib.auth.hashers import check_password
+    from django.core.signing import (BadSignature, SignatureExpired,
+                                     TimestampSigner)
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    email = _norm_email(data.get("email"))
+    code = re.sub(r"\D", "", str(data.get("code", "")))
+    verification_id = str(data.get("verification_id", ""))
+    limited = rate_limited(request, "provider_verify_email_confirm",
+                           10, 600, identifier=email)
+    if limited:
+        return limited
+    signer = TimestampSigner(salt="fastfix-email-otp")
+    try:
+        payload = json.loads(signer.unsign(verification_id, max_age=600))
+    except (BadSignature, SignatureExpired, ValueError):
+        return JsonResponse(
+            {"error": "Verification code expired. Send a new code."},
+            status=400)
+    if payload.get("email") != email or len(code) != 6 or \
+            not check_password(code, payload.get("code_hash", "")):
+        return JsonResponse({"error": "Wrong verification code."},
+                            status=401)
+    dup = _duplicate_worker_error("", email)
+    if dup:
+        return dup
+    return JsonResponse({
+        "ok": True, "email_verified": True,
+        "email_verification_token": _make_contact_token("email", email)})
+
+
 @csrf_exempt
 @require_POST
 def provider_register(request):
@@ -703,20 +909,30 @@ def provider_register(request):
         return JsonResponse(
             {"error": "choose what work you do (electrician, carpenter, ...)"},
             status=400)
+    email = _norm_email(data.get("email"))
+    from django.core.validators import validate_email
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "enter a valid email"}, status=400)
+    dup = _duplicate_worker_error(phone, email)
+    if dup:
+        return dup
     if User.objects.filter(username=username).exists():
-        return JsonResponse({"error": "Could not register with these details. Please login or try different details."}, status=400)
-    if ProviderProfile.objects.filter(phone=phone).exists():
         return JsonResponse(
-            {"error": "Could not register with these details. "
-                      "Please login or try different details."}, status=400)
-
-    email = str(data.get("email", "")).strip()
-    if email:
-        from django.core.validators import validate_email
-        try:
-            validate_email(email)
-        except ValidationError:
-            return JsonResponse({"error": "enter a valid email"}, status=400)
+            {"error": "This mobile number is already registered. "
+                      "Please login instead.", "already_registered": True},
+            status=409)
+    if not _check_contact_token(
+            "phone", phone, data.get("phone_verification_token")):
+        return JsonResponse(
+            {"error": "Verify your mobile number with OTP first."},
+            status=400)
+    if not _check_contact_token(
+            "email", email, data.get("email_verification_token")):
+        return JsonResponse(
+            {"error": "Verify your email with the OTP code first."},
+            status=400)
     try:
         experience_years = max(0, min(60, int(data.get("experience_years") or 0)))
     except (TypeError, ValueError):
@@ -734,9 +950,16 @@ def provider_register(request):
     bank_ifsc = re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", "")))[:11].upper()
     if bank_ifsc and not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", bank_ifsc):
         return JsonResponse({"error": "enter a valid IFSC"}, status=400)
-    user = User.objects.create_user(username=username, password=password, email=email)
-    profile = ProviderProfile.objects.create(
+    from django.utils import timezone as _tz
+    _now = _tz.now()
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=username, password=password, email=email)
+            profile = ProviderProfile.objects.create(
         user=user, display_name=name, phone=phone,
+        email=email, email_verified=True, email_verified_at=_now,
+        phone_verified=True, phone_verified_at=_now,
         business_name=str(data.get("business_name", ""))[:120],
         experience_years=experience_years,
         aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False,
@@ -753,6 +976,12 @@ def provider_register(request):
         emergency_contact_name=str(data.get("emergency_contact_name", ""))[:120],
         emergency_contact_phone=re.sub(r"\D", "", str(data.get("emergency_contact_phone", "")))[-10:],
         date_of_birth=dob)
+    except IntegrityError:
+        dup = _duplicate_worker_error(phone, email)
+        return dup or JsonResponse(
+            {"error": "This mobile number or email is already registered. "
+                      "Please login instead.", "already_registered": True},
+            status=409)
     # Offer every active service under the chosen work categories to start;
     # the professional can trim/prices later in profile settings.
     for svc in Service.objects.filter(category__in=categories, active=True):
@@ -944,20 +1173,65 @@ def digilocker_complete(request):
             dob=datetime.strptime(raw_dob,fmt).date(); break
         except Exception: pass
     now=timezone.now()
-    profile=ProviderProfile.objects.filter(phone=phone).select_related("user").first()
-    if profile is None:
+    email=_norm_email(data.get("email"))
+    profile=ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
+    if profile is not None:
+        # Already fully registered via an earlier DigiLocker session:
+        # cannot register again (same session retry stays idempotent).
+        if profile.aadhaar_verified and profile.digilocker_reference \
+                and profile.digilocker_reference != sid[:120]:
+            return JsonResponse(
+                {"error":"This mobile number is already registered. "
+                         "Please login instead.","already_registered":True},
+                status=409)
+        dup=_duplicate_worker_error("",email,exclude_profile_id=profile.pk)
+        if dup: return dup
+    else:
+        dup=_duplicate_worker_error(phone,email)
+        if dup: return dup
+        from django.core.validators import validate_email as _ve
+        try: _ve(email)
+        except ValidationError:
+            return JsonResponse({"error":"enter a valid email","need_form":True},status=400)
+        if not _check_contact_token("phone",phone,data.get("phone_verification_token")):
+            return JsonResponse({"error":"Verify your mobile number with OTP first.","need_form":True},status=400)
+        if not _check_contact_token("email",email,data.get("email_verification_token")):
+            return JsonResponse({"error":"Verify your email with the OTP code first.","need_form":True},status=400)
         username="pro_"+phone
         user=User.objects.filter(username=username).first()
-        if user is None:
-            user=User.objects.create_user(username=username,
-                password=secrets.token_urlsafe(24),
-                email=str(data.get("email","")).strip()[:254])
-        profile=ProviderProfile.objects.create(user=user,display_name=name,phone=phone,
-            experience_years=max(0,min(60,int(data.get("experience_years") or 0))),
-            address=str(data.get("address",""))[:255],date_of_birth=dob,
-            is_approved=False)
+        if user is not None and hasattr(user,"provider_profile"):
+            return JsonResponse(
+                {"error":"This mobile number is already registered. "
+                         "Please login instead.","already_registered":True},
+                status=409)
+        try:
+            with transaction.atomic():
+                if user is None:
+                    user=User.objects.create_user(username=username,
+                        password=secrets.token_urlsafe(24),email=email)
+                profile=ProviderProfile.objects.create(user=user,display_name=name,phone=phone,
+                    email=email,email_verified=True,email_verified_at=now,
+                    phone_verified=True,phone_verified_at=now,
+                    experience_years=max(0,min(60,int(data.get("experience_years") or 0))),
+                    address=str(data.get("address",""))[:255],date_of_birth=dob,
+                    is_approved=False)
+        except IntegrityError:
+            dup=_duplicate_worker_error(phone,email)
+            return dup or JsonResponse(
+                {"error":"This mobile number or email is already registered. "
+                         "Please login instead.","already_registered":True},
+                status=409)
         for svc in Service.objects.filter(category__in=categories,active=True):
             profile.offered_services.create(service=svc)
+    # Existing profile continuing registration: record contact
+    # verification when valid tokens are supplied.
+    if _check_contact_token("phone",phone,data.get("phone_verification_token")):
+        profile.phone_verified=True; profile.phone_verified_at=now
+    if email and _check_contact_token("email",email,data.get("email_verification_token")):
+        if not profile.email: profile.email=email
+        profile.email_verified=True; profile.email_verified_at=now
+        if not profile.user.email:
+            profile.user.email=email; profile.user.save(update_fields=["email"])
     # Update KYC fields only; never auto-approve, never unapprove approved.
     profile.display_name=name or profile.display_name
     if kyc.get("aadhaar_last4"): profile.aadhaar_last4=kyc["aadhaar_last4"]

@@ -20,7 +20,7 @@ def fake_get(key,token,path):
     if path.endswith("/documents/pan"): return {"data":{"pan":"ABCDE1234F"}}
     return {"data":{"name":"Test Worker"}}
 with patch.object(api,"_sandbox_token",return_value=("key_live_x","tok",None)), patch.object(api,"_sandbox_get",side_effect=fake_get):
-    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess1","phone":"9876543210","display_name":"Test Worker","work":["electrician"]}',content_type="application/json")
+    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess1","phone":"9876543210","email":"sess1@example.com","phone_verification_token":"'+api._make_contact_token("phone","9876543210")+'","email_verification_token":"'+api._make_contact_token("email","sess1@example.com")+'","display_name":"Test Worker","work":["electrician"]}',content_type="application/json")
 print(r.status_code,r.content.decode())
 assert r.status_code==201
 p=ProviderProfile.objects.get(phone="9876543210")
@@ -33,7 +33,7 @@ def fake_get2(key,token,path):
     if path.endswith("/status"): return {"data":{"status":"succeeded"}}
     raise Exception("document fetch failed")
 with patch.object(api,"_sandbox_token",return_value=("key_live_x","tok",None)), patch.object(api,"_sandbox_get",side_effect=fake_get2):
-    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess2","phone":"9876543211","display_name":"Worker Two","work":["electrician"],"aadhaar_last4":"5999"}',content_type="application/json")
+    r=Client().post("/api/v1/provider/digilocker/complete/",data='{"session_id":"sess2","phone":"9876543211","email":"sess2@example.com","phone_verification_token":"'+api._make_contact_token("phone","9876543211")+'","email_verification_token":"'+api._make_contact_token("email","sess2@example.com")+'","display_name":"Worker Two","work":["electrician"],"aadhaar_last4":"5999"}',content_type="application/json")
 print(r.status_code,r.content.decode())
 assert r.status_code==201
 p2=ProviderProfile.objects.get(phone="9876543211")

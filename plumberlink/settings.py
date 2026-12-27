@@ -199,3 +199,18 @@ if not DEBUG:
 # of new code (restart only). Checked via core.flags.enabled().
 FEATURE_FLAGS = {f.strip() for f in os.environ.get(
     "NAMMAWORK_FLAGS", "upi_manual").split(",") if f.strip()}
+
+# --- Email (worker email-OTP verification). No SMTP env = email OTP
+# endpoint returns 503 "not configured" and never fakes verification.
+# Set in Render env: EMAIL_HOST, EMAIL_PORT, EMAIL_HOST_USER,
+# EMAIL_HOST_PASSWORD, DEFAULT_FROM_EMAIL (EMAIL_USE_TLS=1 default).
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "")
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "587") or 587)
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "1") == "1"
+EMAIL_USE_SSL = os.environ.get("EMAIL_USE_SSL", "0") == "1"
+DEFAULT_FROM_EMAIL = os.environ.get(
+    "DEFAULT_FROM_EMAIL", EMAIL_HOST_USER or "FastFix <no-reply@fast-fix.in>")
+EMAIL_BACKEND = os.environ.get(
+    "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")

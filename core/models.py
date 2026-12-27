@@ -181,6 +181,12 @@ class ProviderProfile(models.Model):
     phone_verified = models.BooleanField(
         default=False, help_text="True only after OTP (or admin call) verification")
     phone_verified_at = models.DateTimeField(null=True, blank=True)
+    # Email ownership verification (OTP code sent by email). email is
+    # unique (NULL when absent) so one email = one worker account.
+    email = models.EmailField(null=True, blank=True, unique=True)
+    email_verified = models.BooleanField(
+        default=False, help_text="True only after email OTP verification")
+    email_verified_at = models.DateTimeField(null=True, blank=True)
 
     # Live location while worker is on the app/website, for nearest-worker
     # matching. Customers only ever see distance, never exact coordinates.
@@ -212,6 +218,12 @@ class ProviderProfile(models.Model):
             # Customer search hot path: only approved + available, best first.
             models.Index(fields=["is_approved", "is_available", "-rating_avg"],
                          name="provider_search_idx"),
+        ]
+        constraints = [
+            # One mobile number = one worker account, enforced by the DB
+            # (not only app checks) so races cannot create duplicates.
+            models.UniqueConstraint(fields=["phone"],
+                                    name="provider_phone_unique"),
         ]
 
     def __str__(self):
