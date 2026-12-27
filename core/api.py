@@ -538,6 +538,39 @@ def _require_provider(request):
     return profile, None
 
 
+
+@csrf_exempt
+@require_POST
+def provider_login_photo(request):
+    """Live selfie at every worker login. Authenticated worker only;
+    base64 JPEG max ~600KB, keep last 30 per worker."""
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    img = str(data.get("image_base64", ""))
+    if img.startswith("data:"):
+        img = img.split(",", 1)[-1]
+    if len(img) < 1000 or len(img) > 900000:
+        return JsonResponse({"error": "live photo required"}, status=400)
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(img, validate=True)
+    except Exception:
+        return JsonResponse({"error": "invalid photo"}, status=400)
+    if not raw.startswith(b"\xff\xd8"):
+        return JsonResponse({"error": "photo must be JPEG"}, status=400)
+    from .models import WorkerLoginPhoto
+    photo = WorkerLoginPhoto.objects.create(provider=profile, image_base64=img)
+    old = list(profile.login_photos.order_by("-created_at")[30:])
+    if old:
+        WorkerLoginPhoto.objects.filter(pk__in=[o.pk for o in old]).delete()
+    return JsonResponse({"status": "saved", "id": photo.id,
+                         "created_at": photo.created_at.isoformat()})
+
 @csrf_exempt
 @require_POST
 def provider_register(request):
@@ -645,6 +678,8 @@ def provider_register(request):
         bank_account_last4=re.sub(r"\D", "", str(data.get("bank_account_number", data.get("bank_account_last4", ""))))[-4:],
         bank_ifsc=bank_ifsc,
         address=str(data.get("address", ""))[:255],
+        emergency_contact_name=str(data.get("emergency_contact_name", ""))[:120],
+        emergency_contact_phone=re.sub(r"\D", "", str(data.get("emergency_contact_phone", "")))[-10:],
         date_of_birth=dob)
     # Offer every active service under the chosen work categories to start;
     # the professional can trim/prices later in profile settings.
@@ -864,6 +899,9 @@ def digilocker_complete(request):
         profile.pan_verified=True; profile.pan_verified_at=now
         profile.pan_reference=sid[:120]
     profile.digilocker_reference=sid[:120]
+    if data.get("emergency_contact_name"): profile.emergency_contact_name=str(data["emergency_contact_name"])[:120]
+    if data.get("emergency_contact_phone"): profile.emergency_contact_phone=re.sub(r"\D","",str(data["emergency_contact_phone"]))[-10:]
+    if data.get("address") and not profile.address: profile.address=str(data["address"])[:255]
     if dob and not profile.date_of_birth: profile.date_of_birth=dob
     profile.save()
     return JsonResponse({"status":"registered","pending_approval":not profile.is_approved,

@@ -20,6 +20,8 @@ from urllib.parse import quote
 
 from django.conf import settings
 from django.contrib.auth import authenticate
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.contrib.auth.models import User
 from django.core import signing
 from django.db.models import Count, Q, Sum
@@ -34,7 +36,8 @@ from .models import (AdminAuditLog, AdminRole, AdminTwoFactor, AICallNote,
                      PayoutRequest, PlatformSettings, ProviderProfile,
                      Review, Service, ServiceCategory, WalletEntry)
 from .payments import wallet_balance
-from .ratelimit import rate_limited
+from .ratelimit import (auth_locked, clear_auth_failures, rate_limited,
+                        record_auth_failure, _client_ip)
 
 TOKEN_SALT = "nammawork-admin"
 TOKEN_MAX_AGE = 60 * 60 * 24 * 30  # 30 days (remember me)
@@ -247,14 +250,24 @@ def admin_login(request):
     data = _body(request)
     username = str(data.get("username", "")).strip()
     limited = rate_limited(request, "admin_login", 10, 300,
-                           identifier=username.lower())
+                           identifier=username.lower()) or \
+        auth_locked(request, "admin_login", username.lower())
     if limited:
+        # Audit lockout hits too (hashed IP, no password ever logged).
+        ip_hash = hashlib.sha256(
+            _client_ip(request).encode()).hexdigest()[:16]
+        audit_attempt(username, "login_locked", details=f"ip_hash={ip_hash}")
         return limited
     password = str(data.get("password", ""))
     user = authenticate(username=username, password=password)
     if user is None or not user.is_active or not user.is_staff:
-        audit_attempt(username, "login_failed")
-        return JsonResponse({"error": "wrong username or password"}, status=401)
+        ip_hash = hashlib.sha256(
+            _client_ip(request).encode()).hexdigest()[:16]
+        audit_attempt(username, "login_failed", details=f"ip_hash={ip_hash}")
+        locked = record_auth_failure(request, "admin_login",
+                                     username.lower())
+        return locked or JsonResponse(
+            {"error": "wrong username or password"}, status=401)
     row = _two_factor_row(user)
     if row is not None and row.enabled:
         code = str(data.get("totp_code", "")).strip()
@@ -264,8 +277,12 @@ def admin_login(request):
                                  "username": user.username})
         if not totp_valid(_decrypt_secret(row.secret_encrypted), code):
             audit(user, "login_failed", details="wrong 2FA code")
-            return JsonResponse({"error": "wrong 2FA code",
-                                 "two_factor_required": True}, status=401)
+            locked = record_auth_failure(request, "admin_login",
+                                         username.lower())
+            return locked or JsonResponse(
+                {"error": "wrong 2FA code", "two_factor_required": True},
+                status=401)
+    clear_auth_failures(request, "admin_login", username.lower())
     audit(user, "login_success")
     return JsonResponse({"token": make_admin_token(user),
                          "username": user.username,
@@ -382,6 +399,11 @@ def _worker_json(p):
         "work": [c.name for c in p.categories],
         "areas": [a.name for a in p.areas.all()],
         "address": p.address,
+        "emergency_contact_name": p.emergency_contact_name,
+        "emergency_contact_phone": p.emergency_contact_phone,
+        "login_photos": [{"id": lp.id, "created_at": lp.created_at.isoformat(),
+                          "image": "data:image/jpeg;base64," + lp.image_base64}
+                         for lp in p.login_photos.all()[:10]],
         "upi_id": p.upi_id,
         "rating_avg": p.rating_avg,
         "rating_count": p.rating_count,
@@ -1419,6 +1441,10 @@ def admin_team_create(request):
         return JsonResponse(
             {"error": "username and password (8+ characters) required"},
             status=400)
+    try:
+        validate_password(password)
+    except ValidationError as e:
+        return JsonResponse({"error": "; ".join(e.messages)}, status=400)
     if role not in dict(AdminRole.ROLE_CHOICES):
         return JsonResponse({"error": "invalid role"}, status=400)
     if User.objects.filter(username=username).exists():

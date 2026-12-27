@@ -167,6 +167,8 @@ class ProviderProfile(models.Model):
     upi_id = models.CharField(max_length=80, blank=True, help_text="For payouts")
     bank_account_last4 = models.CharField(max_length=4, blank=True)
     address = models.CharField(max_length=255, blank=True)
+    emergency_contact_name = models.CharField(max_length=120, blank=True)
+    emergency_contact_phone = models.CharField(max_length=15, blank=True)
     date_of_birth = models.DateField(null=True, blank=True)
     aadhaar_photo = models.ImageField(
         upload_to="aadhaar/", blank=True, null=True,
@@ -755,3 +757,15 @@ class AdminAuditLog(models.Model):
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["action", "-created_at"],
                                 name="audit_action_idx")]
+
+
+class WorkerLoginPhoto(models.Model):
+    """Live selfie taken at every worker login (crime-safety record).
+    Stored as base64 JPEG in DB (no public media URL); admin API only."""
+    provider = models.ForeignKey(ProviderProfile, on_delete=models.CASCADE,
+                                 related_name="login_photos")
+    image_base64 = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
