@@ -107,6 +107,7 @@ urlpatterns = [
     path("api/v1/provider/bookings/<str:ref>/confirm-payment/", api.provider_confirm_payment, name="api_provider_confirm_payment"),
     path("api/v1/provider/register/", api.provider_register, name="api_provider_register"),
     path("api/v1/provider/verify-phone/", api.provider_verify_phone, name="api_provider_verify_phone"),
+    path("api/v1/provider/verify-email/msg91/", api.provider_verify_email_msg91, name="api_provider_verify_email_msg91"),
     path("api/v1/provider/verify-email/send/", api.provider_verify_email_send, name="api_provider_verify_email_send"),
     path("api/v1/provider/verify-email/confirm/", api.provider_verify_email_confirm, name="api_provider_verify_email_confirm"),
     path("api/v1/provider/login-photo/", api.provider_login_photo, name="api_provider_login_photo"),

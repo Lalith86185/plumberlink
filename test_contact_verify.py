@@ -128,4 +128,32 @@ with patch.object(api, "_sandbox_token",
                         "phone", "9876501237")}), content_type=J)
     assert r.status_code == 409, r.content
 
-print("PASS contact verification + duplicate blocks")
+
+# 10. Email verify via MSG91 widget (mocked verifyAccessToken bound to email)
+with patch.object(api, "_msg91_verify_token", return_value=(True, None)) as m:
+    r = c.post("/api/v1/provider/verify-email/msg91/",
+               data=json.dumps({"email": "W3@Example.com",
+                                "access_token": "tok"}), content_type=J)
+    assert r.status_code == 200, r.content
+    assert r.json()["email_verification_token"]
+    assert m.call_args.kwargs.get("email") == "w3@example.com", m.call_args
+# duplicate email via MSG91 path -> 409
+with patch.object(api, "_msg91_verify_token", return_value=(True, None)):
+    r = c.post("/api/v1/provider/verify-email/msg91/",
+               data=json.dumps({"email": "w1@example.com",
+                                "access_token": "tok"}), content_type=J)
+    assert r.status_code == 409, r.content
+# identifier mismatch logic: message field carries email
+import os as _os
+_os.environ["MSG91_AUTHKEY"] = "testkey"
+class _Resp:
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def read(self): return json.dumps(
+        {"type": "success", "message": "W3@Example.com"}).encode()
+with patch("urllib.request.urlopen", return_value=_Resp()):
+    ok, err = api._msg91_verify_token("tok", "", email="w3@example.com")
+    assert ok, err
+    ok, err = api._msg91_verify_token("tok", "", email="other@example.com")
+    assert not ok and err.status_code == 401
+print("PASS contact verification + duplicate blocks + MSG91 email")

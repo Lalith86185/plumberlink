@@ -691,9 +691,10 @@ def _duplicate_worker_error(phone, email, exclude_profile_id=None):
     return None
 
 
-def _msg91_verify_token(access_token, phone):
-    """Verify MSG91 widget token server-side, bound to phone.
-    Returns (ok, error_response)."""
+def _msg91_verify_token(access_token, phone, email=""):
+    """Verify MSG91 widget token server-side, bound to phone or email.
+    MSG91 widget supports email identifier; verifyAccessToken returns
+    the verified identifier in the message field. Returns (ok, err)."""
     import os, urllib.request
     authkey = os.environ.get("MSG91_AUTHKEY", "")
     if not authkey:
@@ -718,15 +719,21 @@ def _msg91_verify_token(access_token, phone):
         if isinstance(obj, dict):
             for k, v in obj.items():
                 if k.lower() in ("identifier", "mobile", "mobile_number",
-                                 "message", "phone", "phone_number") and v:
-                    return re.sub(r"\D", "", str(v))[-10:]
+                                 "message", "phone", "phone_number",
+                                 "email") and v:
+                    return str(v).strip()
             for v in obj.values():
                 found = _find_identifier(v)
                 if found:
                     return found
         return ""
 
-    if _find_identifier(result) != phone:
+    ident = _find_identifier(result)
+    if email:
+        if ident.lower() != email.lower():
+            return False, JsonResponse(
+                {"error": "OTP not verified for this email"}, status=401)
+    elif re.sub(r"\D", "", ident)[-10:] != phone:
         return False, JsonResponse(
             {"error": "OTP not verified for this mobile number"}, status=401)
     return True, None
@@ -760,6 +767,41 @@ def provider_verify_phone(request):
         "ok": True, "phone_verified": True,
         "phone_verification_token": _make_contact_token("phone", phone)})
 
+
+
+@csrf_exempt
+@require_POST
+def provider_verify_email_msg91(request):
+    """Registration email Verify button (primary): MSG91 widget email
+    OTP -> signed token. No SMTP needed. SMTP send/confirm below stay
+    as fallback if the widget email channel is unavailable."""
+    from django.core.validators import validate_email
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    email = _norm_email(data.get("email"))
+    access_token = str(data.get("access_token", "")).strip()
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "enter a valid email"}, status=400)
+    if not access_token:
+        return JsonResponse(
+            {"error": "email and OTP token required"}, status=400)
+    limited = rate_limited(request, "provider_verify_email_msg91", 10, 600,
+                           identifier=email)
+    if limited:
+        return limited
+    dup = _duplicate_worker_error("", email)
+    if dup:
+        return dup
+    ok, err = _msg91_verify_token(access_token, "", email=email)
+    if not ok:
+        return err
+    return JsonResponse({
+        "ok": True, "email_verified": True,
+        "email_verification_token": _make_contact_token("email", email)})
 
 @csrf_exempt
 @require_POST
