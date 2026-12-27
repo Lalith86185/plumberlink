@@ -1733,7 +1733,7 @@ def provider_check_phone(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
-    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    phone = re.sub(r"\D", "", str(data.get("phone", "") or request.GET.get("phone", "")))[-10:]
     if len(phone) != 10:
         return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
     limited = rate_limited(request, "provider_check_phone", 10, 600, identifier=phone)
