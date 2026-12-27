@@ -19,6 +19,8 @@ import json
 import re
 
 from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.db.models import Count, Q
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -30,6 +32,17 @@ from .ratelimit import (auth_locked, clear_auth_failures,
                         rate_limited, record_auth_failure)
 
 MAX_PAGE_SIZE = 50
+
+def _password_error(password, user=None):
+    """Server-side password policy (never trust frontend checks)."""
+    try:
+        validate_password(password, user=user)
+    except ValidationError as e:
+        return "; ".join(e.messages)
+    return None
+
+def _valid_indian_phone(phone):
+    return bool(re.fullmatch(r"[6-9]\d{9}", phone or ""))
 
 # Problem-card prices shown to customers. Server copy is authoritative:
 # booking charge = tapped problem price, not the first catalog service.
@@ -403,10 +416,27 @@ def booking_create(request):
                 return JsonResponse({"error": "booking not found"}, status=404)
             return JsonResponse({**_booking_json(existing),
                                  "idempotent_replay": True}, status=200)
-    if not name or not (10 <= len(phone) <= 15) or not provider_id:
+    phone10 = phone[2:] if phone.startswith("91") and len(phone) == 12 else phone
+    if not name or len(name) > 120 or not _valid_indian_phone(phone10) or not provider_id:
         return JsonResponse(
             {"error": "customer_name, valid customer_phone and provider_id required"},
             status=400)
+    phone = phone10
+    try:
+        latitude = float(data["latitude"]) if data.get("latitude") is not None else None
+        longitude = float(data["longitude"]) if data.get("longitude") is not None else None
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "invalid location"}, status=400)
+    if (latitude is not None and not -90 <= latitude <= 90) or \
+            (longitude is not None and not -180 <= longitude <= 180):
+        return JsonResponse({"error": "invalid location"}, status=400)
+    preferred_date = data.get("preferred_date") or None
+    if preferred_date:
+        from datetime import date as _date
+        try:
+            preferred_date = _date.fromisoformat(str(preferred_date)[:10])
+        except ValueError:
+            return JsonResponse({"error": "invalid preferred_date"}, status=400)
 
     blocked = CustomerProfile.objects.filter(
         phone__endswith=phone[-10:], is_blocked=True).exists()
@@ -441,10 +471,9 @@ def booking_create(request):
             provider=provider, customer_name=name, customer_phone=phone,
             service=service, locality=locality,
             area_detail=str(data.get("area_detail", ""))[:200],
-            latitude=(float(data["latitude"]) if data.get("latitude") is not None else None),
-            longitude=(float(data["longitude"]) if data.get("longitude") is not None else None),
+            latitude=latitude, longitude=longitude,
             preferred_time=str(data.get("preferred_time", ""))[:40],
-            preferred_date=(data.get("preferred_date") or None),
+            preferred_date=preferred_date,
             notes=str(data.get("notes", ""))[:1000],
             quoted_amount=(PROBLEM_PRICES.get(str(data.get("problem", "")).strip())
                            or PROBLEM_PRICES.get(str(data.get("notes", "")).strip().split(" — ")[0])),
@@ -554,6 +583,9 @@ def provider_register(request):
             {"error": "name, username and password (8+ characters) required"}, status=400)
     if not re.fullmatch(r"[6-9]\d{9}", phone):
         return JsonResponse({"error": "enter a valid 10-digit mobile number"}, status=400)
+    pw_err = _password_error(password)
+    if pw_err:
+        return JsonResponse({"error": pw_err}, status=400)
     if not re.fullmatch(r"\d{4}", aadhaar_last4):
         return JsonResponse(
             {"error": "enter only the last 4 digits of your Aadhaar card"}, status=400)
@@ -574,11 +606,34 @@ def provider_register(request):
                       "Please login or try different details."}, status=400)
 
     email = str(data.get("email", "")).strip()
+    if email:
+        from django.core.validators import validate_email
+        try:
+            validate_email(email)
+        except ValidationError:
+            return JsonResponse({"error": "enter a valid email"}, status=400)
+    try:
+        experience_years = max(0, min(60, int(data.get("experience_years") or 0)))
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "invalid experience_years"}, status=400)
+    dob = data.get("date_of_birth") or None
+    if dob:
+        from datetime import date as _date
+        try:
+            dob = _date.fromisoformat(str(dob)[:10])
+        except ValueError:
+            return JsonResponse({"error": "invalid date_of_birth"}, status=400)
+    upi_id = str(data.get("upi_id", "")).strip()[:80]
+    if upi_id and not re.fullmatch(r"[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}", upi_id):
+        return JsonResponse({"error": "enter a valid UPI ID"}, status=400)
+    bank_ifsc = re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", "")))[:11].upper()
+    if bank_ifsc and not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", bank_ifsc):
+        return JsonResponse({"error": "enter a valid IFSC"}, status=400)
     user = User.objects.create_user(username=username, password=password, email=email)
     profile = ProviderProfile.objects.create(
         user=user, display_name=name, phone=phone,
         business_name=str(data.get("business_name", ""))[:120],
-        experience_years=max(0, min(60, int(data.get("experience_years") or 0))),
+        experience_years=experience_years,
         aadhaar_last4=aadhaar_last4, aadhaar_verified=False, is_approved=False,
         aadhaar_photo=None,  # UIDAI: do not store Aadhaar photocopies
         profile_photo=request.FILES.get("profile_photo"),
@@ -586,11 +641,11 @@ def provider_register(request):
         work_photo_2=request.FILES.get("work_photo_2"),
         work_photo_3=request.FILES.get("work_photo_3"),
         pan_last4=re.sub(r"[^A-Za-z0-9]", "", str(data.get("pan", data.get("pan_last4", ""))))[-4:].upper(),
-        upi_id=str(data.get("upi_id", ""))[:80],
+        upi_id=upi_id,
         bank_account_last4=re.sub(r"\D", "", str(data.get("bank_account_number", data.get("bank_account_last4", ""))))[-4:],
-        bank_ifsc=re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", "")))[:11].upper(),
+        bank_ifsc=bank_ifsc,
         address=str(data.get("address", ""))[:255],
-        date_of_birth=(data.get("date_of_birth") or None))
+        date_of_birth=dob)
     # Offer every active service under the chosen work categories to start;
     # the professional can trim/prices later in profile settings.
     for svc in Service.objects.filter(category__in=categories, active=True):
@@ -1009,10 +1064,13 @@ def customer_register(request):
     password = str(data.get("password", ""))
     if not name:
         return JsonResponse({"error": "enter your name"}, status=400)
-    if len(phone) != 10:
+    if not _valid_indian_phone(phone):
         return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
-    if len(password) < 6:
-        return JsonResponse({"error": "password must be 6+ characters"}, status=400)
+    if len(password) < 8:
+        return JsonResponse({"error": "password must be 8+ characters"}, status=400)
+    pw_err = _password_error(password)
+    if pw_err:
+        return JsonResponse({"error": pw_err}, status=400)
     if CustomerProfile.objects.filter(phone=phone).exists():
         return JsonResponse({"error": "Could not register with this mobile number. Please login or try again."}, status=400)
     from django.contrib.auth.models import User
