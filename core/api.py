@@ -1740,7 +1740,7 @@ def msg91_otp_login(request):
     def _find_identifier(obj):
         if isinstance(obj, dict):
             for k, v in obj.items():
-                if k.lower() in ("identifier", "mobile", "mobile_number",
+                if k.lower() in ("identifier", "mobile", "mobile_number", "message",
                                  "phone", "phone_number") and v:
                     return re.sub(r"\D", "", str(v))[-10:]
             for v in obj.values():
