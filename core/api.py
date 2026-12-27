@@ -672,6 +672,10 @@ def provider_login(request):
     profile = getattr(user, "provider_profile", None)
     if profile is None:
         return JsonResponse({"error": "this is not a professional account"}, status=403)
+    if not profile.aadhaar_verified and not user.username.startswith("demo_"):
+        return JsonResponse(
+            {"error": "Complete DigiLocker verification first. You cannot login till DigiLocker is verified.",
+             "kyc_required": True}, status=403)
     if not profile.is_approved:
         return JsonResponse(
             {"error": "your profile is waiting for admin approval"}, status=403)
