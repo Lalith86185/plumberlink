@@ -26,7 +26,8 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .models import (Notification, AICallNote, Booking, CustomerProfile, Locality, ProviderProfile, Service,
                      ServiceCategory)
-from .ratelimit import rate_limited
+from .ratelimit import (auth_locked, clear_auth_failures,
+                        rate_limited, record_auth_failure)
 
 MAX_PAGE_SIZE = 50
 
@@ -566,11 +567,11 @@ def provider_register(request):
             {"error": "choose what work you do (electrician, carpenter, ...)"},
             status=400)
     if User.objects.filter(username=username).exists():
-        return JsonResponse({"error": "username already taken"}, status=400)
+        return JsonResponse({"error": "Could not register with these details. Please login or try different details."}, status=400)
     if ProviderProfile.objects.filter(phone=phone).exists():
         return JsonResponse(
-            {"error": "this mobile number is already registered. "
-                      "Use your own number, or login if this is you."}, status=400)
+            {"error": "Could not register with these details. "
+                      "Please login or try different details."}, status=400)
 
     email = str(data.get("email", "")).strip()
     user = User.objects.create_user(username=username, password=password, email=email)
@@ -687,17 +688,22 @@ def provider_login(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
+    username = str(data.get("username", "")).strip()
     limited = rate_limited(request, "provider_login", 10, 300,
-                           identifier=str(data.get("username", "")).strip().lower())
+                           identifier=username.lower()) or \
+        auth_locked(request, "provider_login", username.lower())
     if limited:
         return limited
     user = authenticate(request, username=str(data.get("username", "")).strip(),
                         password=str(data.get("password", "")))
-    if user is None:
-        return JsonResponse({"error": "wrong username or password"}, status=401)
-    profile = getattr(user, "provider_profile", None)
-    if profile is None:
-        return JsonResponse({"error": "this is not a professional account"}, status=403)
+    profile = getattr(user, "provider_profile", None) if user else None
+    if user is None or profile is None:
+        # Generic: never reveal whether the username exists / its type.
+        locked = record_auth_failure(request, "provider_login",
+                                     username.lower())
+        return locked or JsonResponse(
+            {"error": "wrong username or password"}, status=401)
+    clear_auth_failures(request, "provider_login", username.lower())
     if not profile.aadhaar_verified and not user.username.startswith("demo_"):
         return JsonResponse(
             {"error": "Complete DigiLocker verification first. You cannot login till DigiLocker is verified.",
@@ -996,7 +1002,7 @@ def customer_register(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
     name = str(data.get("name", "")).strip()
-    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    phone = re.sub(r"\D", "", str(data.get("phone", "") or request.GET.get("phone", "")))[-10:]
     limited = rate_limited(request, "customer_register", 10, 3600, identifier=phone)
     if limited:
         return limited
@@ -1008,7 +1014,7 @@ def customer_register(request):
     if len(password) < 6:
         return JsonResponse({"error": "password must be 6+ characters"}, status=400)
     if CustomerProfile.objects.filter(phone=phone).exists():
-        return JsonResponse({"error": "this mobile number is already registered. Please login."}, status=400)
+        return JsonResponse({"error": "Could not register with this mobile number. Please login or try again."}, status=400)
     from django.contrib.auth.models import User
     user = User.objects.create_user(username="cust_" + phone, password=password, first_name=name)
     profile = CustomerProfile.objects.create(user=user, phone=phone)
@@ -1025,13 +1031,18 @@ def customer_login(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
     phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
-    limited = rate_limited(request, "customer_login", 10, 300, identifier=phone)
+    limited = rate_limited(request, "customer_login", 10, 300,
+                           identifier=phone) or \
+        auth_locked(request, "customer_login", phone)
     if limited:
         return limited
     user = authenticate(request, username="cust_" + phone,
                         password=str(data.get("password", "")))
     if user is None or getattr(user, "customer_profile", None) is None:
-        return JsonResponse({"error": "wrong mobile number or password"}, status=401)
+        locked = record_auth_failure(request, "customer_login", phone)
+        return locked or JsonResponse(
+            {"error": "wrong mobile number or password"}, status=401)
+    clear_auth_failures(request, "customer_login", phone)
     login(request, user)
     return JsonResponse({"customer": _customer_json(user.customer_profile),
                          "token": _make_token(user)})
@@ -1069,6 +1080,9 @@ def customer_otp_login(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
+    limited = rate_limited(request, "firebase_otp_login", 10, 600)
+    if limited:
+        return limited
     phone = _verify_firebase_phone_token(str(data.get("id_token", "")))
     if not phone:
         return JsonResponse({"error": "OTP verification failed. Please try again."}, status=401)
@@ -1184,7 +1198,9 @@ def customer_otp_verify(request):
     except Exception:
         return JsonResponse({"error": "OTP expired. Tap Send OTP again."}, status=401)
     phone, vid = payload["phone"], payload["vid"]
-    limited = rate_limited(request, "otp_verify", 10, 600, identifier=phone)
+    limited = rate_limited(request, "otp_verify", 10, 600,
+                           identifier=phone) or \
+        auth_locked(request, "otp_verify", phone)
     if limited:
         return limited
     cid, token, err = _mc_token()
@@ -1195,7 +1211,10 @@ def customer_otp_verify(request):
         "verificationId": vid, "code": str(data.get("otp", "")).strip()}, token)
     status = ((result or {}).get("data") or {}).get("verificationStatus", "")
     if err or status != "VERIFICATION_COMPLETED":
-        return JsonResponse({"error": "Wrong OTP. Please try again."}, status=401)
+        locked = record_auth_failure(request, "otp_verify", phone)
+        return locked or JsonResponse(
+            {"error": "Wrong OTP. Please try again."}, status=401)
+    clear_auth_failures(request, "otp_verify", phone)
     name = str(data.get("name", "")).strip()
     profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
     if profile is None:
@@ -1499,7 +1518,9 @@ def msg91_otp_login(request):
     role = str(data.get("role", "customer")).strip()
     if not access_token or len(phone) != 10:
         return JsonResponse({"error": "OTP verification token and mobile number required"}, status=400)
-    limited = rate_limited(request, "msg91_login", 10, 600, identifier=phone)
+    limited = rate_limited(request, "msg91_login", 10, 600,
+                           identifier=phone) or \
+        auth_locked(request, "msg91_login", phone)
     if limited:
         return limited
     authkey = os.environ.get("MSG91_AUTHKEY", "")
@@ -1515,7 +1536,8 @@ def msg91_otp_login(request):
     except Exception:
         return JsonResponse({"error": "OTP verification failed. Try again."}, status=502)
     if str(result.get("type", "")).lower() != "success":
-        return JsonResponse({"error": "OTP not verified"}, status=401)
+        locked = record_auth_failure(request, "msg91_login", phone)
+        return locked or JsonResponse({"error": "OTP not verified"}, status=401)
     # Bind token to phone: a valid OTP for YOUR number must not log you
     # in as someone else. MSG91 returns the verified identifier; fail
     # closed if it is missing or does not match the submitted phone.
@@ -1531,8 +1553,10 @@ def msg91_otp_login(request):
                     return found
         return ""
     if _find_identifier(result) != phone:
-        return JsonResponse({"error": "OTP not verified for this mobile number"},
-                            status=401)
+        locked = record_auth_failure(request, "msg91_login", phone)
+        return locked or JsonResponse(
+            {"error": "OTP not verified for this mobile number"}, status=401)
+    clear_auth_failures(request, "msg91_login", phone)
     if role == "worker":
         profile = ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
         if profile is None:
@@ -1643,7 +1667,6 @@ def kyc_verify_documents(request):
 
 
 @csrf_exempt
-@require_POST
 def provider_check_phone(request):
     """Worker OTP login pre-check: only registered, DigiLocker-verified,
     admin-approved workers may receive an OTP login. Rate-limited;
