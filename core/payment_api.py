@@ -40,7 +40,15 @@ def provider_pay_dues(request):
     balance = wallet_balance(profile)
     if balance >= 0:
         return JsonResponse({"error": "No dues to pay", "balance": str(balance)}, status=400)
-    amount = money(-balance)
+    # Worker can pay ANY amount toward dues (empty = full dues).
+    raw = _body(request).get("amount")
+    try:
+        amount = money(raw) if raw not in (None, "") else money(-balance)
+    except Exception:
+        return JsonResponse({"error": "Enter a valid amount"}, status=400)
+    if amount <= 0:
+        return JsonResponse({"error": "Amount must be at least ₹1"}, status=400)
+    amount = min(amount, money(-balance))
     txn = PaymentTransaction.objects.filter(
         provider=profile, purpose="pay_dues",
         status__in=("created", "utr_review"), amount=amount).first()
