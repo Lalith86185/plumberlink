@@ -172,6 +172,8 @@ def booking_create(request, provider_id):
             if request.user.is_authenticated and hasattr(request.user, "customer_profile"):
                 booking.customer = request.user
             booking.save()
+            # Remember ownership in session so booking page is not public.
+            request.session[f"booking:{booking.ref_code}"] = booking.customer_phone[-10:]
             messages.success(request, f"Booking request {booking.ref_code} sent to {provider.display_name}.")
             return redirect("booking_detail", ref=booking.ref_code)
     else:
@@ -188,6 +190,23 @@ def booking_detail(request, ref):
     booking = get_object_or_404(
         Booking.objects.select_related("provider", "service", "locality"),
         ref_code__iexact=ref.strip())
+    # SECURITY: ref code alone must not open someone else's booking
+    # (name/address). Allow: staff, assigned worker, logged-in customer
+    # owner, session that created/tracked it, or matching ?phone=.
+    import re as _re
+    phone10 = _re.sub(r"\D", "", booking.customer_phone)[-10:]
+    user = request.user
+    allowed = (
+        (user.is_authenticated and user.is_staff)
+        or (user.is_authenticated and booking.customer_id == user.id)
+        or (user.is_authenticated and getattr(user, "provider_profile", None)
+            is not None and booking.provider_id == user.provider_profile.id)
+        or request.session.get(f"booking:{booking.ref_code}") == phone10
+        or _re.sub(r"\D", "", request.GET.get("phone", ""))[-10:] == phone10
+        and bool(request.GET.get("phone")))
+    if not allowed:
+        messages.error(request, "Enter your booking reference and mobile number.")
+        return redirect("booking_track")
     can_review = (booking.status == Booking.STATUS_COMPLETED
                   and not hasattr(booking, "review"))
     flow = Booking.STATUS_FLOW
@@ -209,6 +228,7 @@ def booking_track(request):
                 ref_code__iexact=form.cleaned_data["ref_code"].strip(),
                 customer_phone=form.cleaned_data["phone"]).first()
             if booking:
+                request.session[f"booking:{booking.ref_code}"] = booking.customer_phone[-10:]
                 return redirect("booking_detail", ref=booking.ref_code)
             messages.error(request, "No booking found with that reference and phone number.")
     else:

@@ -381,6 +381,8 @@ def booking_create(request):
         existing = (Booking.objects.select_related("provider", "service", "locality")
                     .filter(idempotency_key=idem).first())
         if existing is not None:
+            if re.sub(r"\D", "", existing.customer_phone)[-10:] != phone[-10:]:
+                return JsonResponse({"error": "booking not found"}, status=404)
             return JsonResponse({**_booking_json(existing),
                                  "idempotent_replay": True}, status=200)
     if not name or not (10 <= len(phone) <= 15) or not provider_id:
@@ -511,6 +513,10 @@ def provider_register(request):
         except json.JSONDecodeError:
             return JsonResponse({"error": "invalid JSON"}, status=400)
 
+    limited = rate_limited(request, "provider_register", 10, 3600,
+                           identifier=re.sub(r"\D", "", str(data.get("phone", "")))[-10:])
+    if limited:
+        return limited
     name = str(data.get("display_name", "")).strip()
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
@@ -609,6 +615,9 @@ def _sandbox_token():
 def digilocker_start(request):
     """Start Sandbox DigiLocker session for worker KYC (before account creation)."""
     import urllib.request
+    limited = rate_limited(request, "digilocker_start", 10, 3600)
+    if limited:
+        return limited
     key,token,err=_sandbox_token()
     if err:
         return JsonResponse({"error":err,"status":"kyc_not_connected"}, status=501)
@@ -811,6 +820,10 @@ def provider_booking_status(request, ref):
             {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
             status=403)
     if new_status == "in_progress":
+        limited = rate_limited(request, "start_code", 10, 600,
+                               identifier=f"{profile.id}:{ref}")
+        if limited:
+            return limited
         entered = str(data.get("start_code", "")).strip()
         if not booking.start_code or entered != booking.start_code:
             return JsonResponse(
@@ -861,6 +874,10 @@ def ai_call_create(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
 
+    limited = rate_limited(request, "ai_call", 10, 3600,
+                           identifier=re.sub(r"\D", "", str(data.get("caller_phone", "")))[-10:])
+    if limited:
+        return limited
     caller_type = str(data.get("caller_type", "")).strip()
     phone = re.sub(r"\D", "", str(data.get("caller_phone", "")))
     if phone.startswith("91") and len(phone) == 12:
@@ -963,6 +980,9 @@ def customer_register(request):
         return JsonResponse({"error": "invalid JSON"}, status=400)
     name = str(data.get("name", "")).strip()
     phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    limited = rate_limited(request, "customer_register", 10, 3600, identifier=phone)
+    if limited:
+        return limited
     password = str(data.get("password", ""))
     if not name:
         return JsonResponse({"error": "enter your name"}, status=400)
@@ -1180,7 +1200,16 @@ def customer_otp_verify(request):
 @csrf_exempt
 @require_POST
 def customer_direct_login(request):
-    """Direct login (name + mobile, no OTP) - temporary, per owner 2026-12-16."""
+    """Direct login (name + mobile, no OTP).
+
+    SECURITY: anyone who knows a phone number could log in as that
+    customer, so this is OFF unless ALLOW_DIRECT_LOGIN=1 is set in the
+    server env (local demo only). Customer login is OTP (2026-12-27).
+    """
+    import os
+    if os.environ.get("ALLOW_DIRECT_LOGIN", "") != "1":
+        return JsonResponse(
+            {"error": "Login with OTP. Direct login is disabled."}, status=403)
     try:
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
@@ -1404,9 +1433,10 @@ def _notif_json(n):
 
 @require_GET
 def customer_notifications(request):
-    phone = re.sub(r"\D","",request.GET.get("phone",""))[-10:]
-    if len(phone) != 10:
-        return JsonResponse({"error":"phone required"}, status=400)
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    phone = profile.phone[-10:]
     qs = Notification.objects.filter(audience="customer", phone=phone)[:50]
     return JsonResponse({"results":[_notif_json(n) for n in qs],
                          "unread": Notification.objects.filter(audience="customer",phone=phone,is_read=False).count()})
@@ -1414,9 +1444,10 @@ def customer_notifications(request):
 @csrf_exempt
 @require_POST
 def customer_notifications_read(request):
-    try: data=json.loads(request.body or "{}")
-    except Exception: data={}
-    phone=re.sub(r"\D","",str(data.get("phone","")))[-10:]
+    profile, err = _require_customer(request)
+    if err:
+        return err
+    phone = profile.phone[-10:]
     Notification.objects.filter(audience="customer",phone=phone,is_read=False).update(is_read=True)
     return JsonResponse({"ok":True})
 
@@ -1451,6 +1482,9 @@ def msg91_otp_login(request):
     role = str(data.get("role", "customer")).strip()
     if not access_token or len(phone) != 10:
         return JsonResponse({"error": "OTP verification token and mobile number required"}, status=400)
+    limited = rate_limited(request, "msg91_login", 10, 600, identifier=phone)
+    if limited:
+        return limited
     authkey = os.environ.get("MSG91_AUTHKEY", "")
     if not authkey:
         return JsonResponse({"error": "OTP server key not configured yet"}, status=503)
@@ -1465,6 +1499,23 @@ def msg91_otp_login(request):
         return JsonResponse({"error": "OTP verification failed. Try again."}, status=502)
     if str(result.get("type", "")).lower() != "success":
         return JsonResponse({"error": "OTP not verified"}, status=401)
+    # Bind token to phone: a valid OTP for YOUR number must not log you
+    # in as someone else. MSG91 returns the verified identifier; fail
+    # closed if it is missing or does not match the submitted phone.
+    def _find_identifier(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k.lower() in ("identifier", "mobile", "mobile_number",
+                                 "phone", "phone_number") and v:
+                    return re.sub(r"\D", "", str(v))[-10:]
+            for v in obj.values():
+                found = _find_identifier(v)
+                if found:
+                    return found
+        return ""
+    if _find_identifier(result) != phone:
+        return JsonResponse({"error": "OTP not verified for this mobile number"},
+                            status=401)
     if role == "worker":
         profile = ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
         if profile is None:
@@ -1555,6 +1606,9 @@ def kyc_verify_documents(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
+    limited = rate_limited(request, "kyc_verify_documents", 20, 3600)
+    if limited:
+        return limited
     pan = re.sub(r"[^A-Za-z0-9]", "", str(data.get("pan", ""))).upper()
     if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
         return JsonResponse({"ok": False, "error": "PAN number is not valid"}, status=400)
@@ -1569,3 +1623,33 @@ def kyc_verify_documents(request):
     bank = branch = ""
     return JsonResponse({"ok": True, "pan_valid": True, "bank": bank,
                          "branch": branch, "ifsc": ifsc})
+
+
+@csrf_exempt
+@require_POST
+def provider_check_phone(request):
+    """Worker OTP login pre-check: only registered, DigiLocker-verified,
+    admin-approved workers may receive an OTP login. Rate-limited;
+    returns no personal data."""
+    try:
+        data = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    if len(phone) != 10:
+        return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
+    limited = rate_limited(request, "provider_check_phone", 10, 600, identifier=phone)
+    if limited:
+        return limited
+    profile = ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
+    if profile is None:
+        return JsonResponse(
+            {"error": "No worker account with this mobile number. Please register first."},
+            status=404)
+    if not profile.aadhaar_verified and not profile.user.username.startswith("demo_"):
+        return JsonResponse(
+            {"error": "Complete DigiLocker verification first. You cannot login till DigiLocker is verified.",
+             "kyc_required": True}, status=403)
+    if not profile.is_approved and not profile.user.username.startswith("demo_"):
+        return JsonResponse({"error": "your profile is waiting for admin approval"}, status=403)
+    return JsonResponse({"ok": True})
