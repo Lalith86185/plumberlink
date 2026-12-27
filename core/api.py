@@ -1469,6 +1469,10 @@ def msg91_otp_login(request):
         profile = ProviderProfile.objects.filter(phone__endswith=phone).select_related("user").first()
         if profile is None:
             return JsonResponse({"error": "No worker account with this mobile number. Please register first."}, status=404)
+        if not profile.aadhaar_verified and not profile.user.username.startswith("demo_"):
+            return JsonResponse({"error": "Complete DigiLocker verification first. You cannot login till DigiLocker is verified.", "kyc_required": True}, status=403)
+        if not profile.is_approved and not profile.user.username.startswith("demo_"):
+            return JsonResponse({"error": "your profile is waiting for admin approval"}, status=403)
         profile.phone_verified = True
         profile.save(update_fields=["phone_verified"])
         login(request, profile.user)
