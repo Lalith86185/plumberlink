@@ -6,7 +6,7 @@ from django.shortcuts import redirect
 from django.urls import reverse
 
 from core import admin_api, api, app_views, payment_api, views as v
-from core import payments as payment_core, razorpay_api
+from core import payments as payment_core
 
 
 def legacy_plumbers(request):
@@ -91,12 +91,12 @@ urlpatterns = [
     path("api/v1/provider/wallet/", api.provider_wallet, name="api_provider_wallet"),
     path("api/v1/deals/", api.deals, name="api_deals"),
     path("api/v1/provider/earnings/", payment_api.provider_earnings_detail, name="api_provider_earnings"),
-    path("api/v1/provider/bookings/<str:ref>/simulate-test-payment/", payment_api.provider_simulate_test_payment, name="simulate_test_payment"),
     path("api/v1/provider/pay-dues/", payment_api.provider_pay_dues, name="api_pay_dues"),
     path("api/v1/provider/payout/", payment_api.provider_payout_request, name="api_payout"),
-    path("api/v1/provider/bookings/<str:ref>/create-order/", razorpay_api.create_order, name="razorpay_create_order"),
-    path("api/v1/provider/pay-dues/razorpay/", razorpay_api.create_dues_order, name="razorpay_dues_order"),
-    path("api/v1/payments/verify/", razorpay_api.verify_payment, name="razorpay_verify"),
+    # Free UPI: QR + UTR submission, finance/gateway verification only
+    path("api/v1/bookings/<str:ref>/submit-utr/", payment_api.booking_submit_utr, name="booking_submit_utr"),
+    path("api/v1/provider/pay-dues/submit-utr/", payment_api.provider_dues_submit_utr, name="dues_submit_utr"),
+    path("api/v1/admin/payments/<str:order_id>/verify-utr/", payment_api.admin_verify_utr, name="admin_verify_utr"),
     path("api/v1/payments/webhook/", payment_core.payment_webhook, name="payment_webhook"),
     path("api/v1/admin/finance/", payment_api.admin_finance, name="admin_finance"),
     path("api/v1/admin/finance/csv/", payment_api.admin_finance_csv, name="admin_finance_csv"),

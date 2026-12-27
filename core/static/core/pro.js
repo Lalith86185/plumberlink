@@ -21,7 +21,14 @@ function msg(text, ok) {
   if (ok) setTimeout(() => m.className = 'msg', 5000);
 }
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000); // Render wake-up
+  let r;
+  try { r = await fetch(path, {...(opts || {}), signal: ctrl.signal}); }
+  catch (e) {
+    if (e.name === 'AbortError') throw new Error('Server is taking too long. Please tap again.');
+    throw e;
+  } finally { clearTimeout(timer); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');
   return data;
@@ -41,6 +48,7 @@ const LABEL = {requested: 'New request', accepted: 'Accepted',
   completed: 'Completed', rejected: 'Rejected', cancelled: 'Cancelled'};
 
 async function loadJobs() {
+  $('#jobs').innerHTML = '<div class="skeleton"><div class="sk w40"></div><div class="sk w70"></div></div>'.repeat(2);
   try {
     const all = await api('/api/v1/provider/bookings/?page_size=50');
     const count = s => all.results.filter(b => b.status === s).length;
@@ -68,6 +76,7 @@ async function loadJobs() {
 }
 
 window.updateStatus = async function (ref, status) {
+  msg('Updating: ' + (LABEL[status] || status) + '…', true); // optimistic
   try {
     await post(`/api/v1/provider/bookings/${encodeURIComponent(ref)}/status/`, {status});
     msg('Job updated: ' + (LABEL[status] || status), true);

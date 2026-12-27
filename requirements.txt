@@ -6,3 +6,5 @@ gunicorn==26.2.0
 psycopg[binary]==3.2.4  # only needed when DATABASE_URL points at PostgreSQL
 # For PostgreSQL later (optional): psycopg[binary]>=3.1
 PyJWT[crypto]==2.10.1
+argon2-cffi>=23.1  # Argon2id password hashing (Django Argon2PasswordHasher)
+brotli>=1.1  # WhiteNoise serves .br precompressed static files when present

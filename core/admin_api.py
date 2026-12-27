@@ -34,6 +34,7 @@ from .models import (AdminAuditLog, AdminRole, AdminTwoFactor, AICallNote,
                      PayoutRequest, PlatformSettings, ProviderProfile,
                      Review, Service, ServiceCategory, WalletEntry)
 from .payments import wallet_balance
+from .ratelimit import rate_limited
 
 TOKEN_SALT = "nammawork-admin"
 TOKEN_MAX_AGE = 60 * 60 * 24 * 30  # 30 days (remember me)
@@ -245,6 +246,10 @@ def _two_factor_row(user):
 def admin_login(request):
     data = _body(request)
     username = str(data.get("username", "")).strip()
+    limited = rate_limited(request, "admin_login", 10, 300,
+                           identifier=username.lower())
+    if limited:
+        return limited
     password = str(data.get("password", ""))
     user = authenticate(username=username, password=password)
     if user is None or not user.is_active or not user.is_staff:
@@ -1047,6 +1052,14 @@ def admin_settings(request):
             cfg.commission_percent = pct
         if "support_phone" in data:
             cfg.support_phone = str(data["support_phone"]).strip()[:20]
+        if "upi_id" in data:
+            upi = str(data["upi_id"]).strip()[:80]
+            if upi and "@" not in upi:
+                return JsonResponse({"error": "UPI ID must look like name@bank"},
+                                    status=400)
+            cfg.upi_id = upi
+        if "upi_payee_name" in data:
+            cfg.upi_payee_name = str(data["upi_payee_name"]).strip()[:80] or "NammaWork"
         cfg.save()
         audit(user, "settings_save", "settings", cfg.pk,
               f"commission={cfg.commission_percent}%")
@@ -1056,6 +1069,8 @@ def admin_settings(request):
     return JsonResponse({
         "commission_percent": f"{cfg.commission_percent:.2f}",
         "support_phone": cfg.support_phone,
+        "upi_id": cfg.upi_id, "upi_payee_name": cfg.upi_payee_name,
+        "upi_configured": bool(cfg.upi_id),
         "categories": [_category_json(c) for c in cats],
     })
 

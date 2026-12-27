@@ -21,7 +21,14 @@ function msg(text, ok) {
   if (ok) setTimeout(() => m.className = 'msg', 5000);
 }
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000); // Render wake-up
+  let r;
+  try { r = await fetch(path, {...(opts || {}), signal: ctrl.signal}); }
+  catch (e) {
+    if (e.name === 'AbortError') throw new Error('Server is taking too long. Please tap again.');
+    throw e;
+  } finally { clearTimeout(timer); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');
   return data;
@@ -49,7 +56,7 @@ async function findProviders() {
   if (selectedCategory) params.set('category', selectedCategory);
   if ($('#locality').value) params.set('locality', $('#locality').value);
   if ($('#search').value.trim()) params.set('q', $('#search').value.trim());
-  $('#providers').innerHTML = '<p class="muted">Searching…</p>';
+  $('#providers').innerHTML = '<div class="skeleton"><div class="sk w40"></div><div class="sk w70"></div><div class="sk"></div></div>'.repeat(3);
   show('providers');
   try {
     const data = await api('/api/v1/providers/?' + params);
@@ -80,6 +87,11 @@ async function findProviders() {
   } catch (e) { msg(e.message); }
 }
 $('#find-btn').addEventListener('click', findProviders);
+let _searchTimer;
+$('#search').addEventListener('input', () => {
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(findProviders, 400); // debounce search
+});
 
 window.openProvider = async function (id) {
   try {
@@ -107,6 +119,7 @@ $('#book-btn').addEventListener('click', async () => {
     const b = await api('/api/v1/bookings/', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
+        idempotency_key: (window.crypto && crypto.randomUUID ? crypto.randomUUID() : 'bk-' + Date.now()),
         provider_id: currentProvider.id,
         customer_name: $('#bk-name').value.trim(),
         customer_phone: $('#bk-phone').value.trim(),

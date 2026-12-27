@@ -14,8 +14,11 @@ from django.views.decorators.http import require_GET, require_POST
 from .admin_api import audit, require_perm
 from .api import _require_provider
 from .models import Booking, PaymentTransaction, PayoutRequest, WalletEntry
+from .ratelimit import rate_limited
 from .payments import (MIN_PAYOUT, WALLET_DUE_LIMIT, commission_percent,
-                       gateway_is_test, money, wallet_balance, _order_id)
+                       gateway_is_test, money, submit_utr, upi_configured,
+                       upi_qr_payload, verify_utr_paid, wallet_balance,
+                       _order_id)
 
 
 def _body(request):
@@ -31,22 +34,30 @@ def provider_pay_dues(request):
     profile, err = _require_provider(request)
     if err:
         return err
+    limited = rate_limited(request, "payment", 30, 600, identifier=str(profile.id))
+    if limited:
+        return limited
     balance = wallet_balance(profile)
     if balance >= 0:
         return JsonResponse({"error": "No dues to pay", "balance": str(balance)}, status=400)
     amount = money(-balance)
     txn = PaymentTransaction.objects.filter(
-        provider=profile, purpose="pay_dues", status="created", amount=amount).first()
+        provider=profile, purpose="pay_dues",
+        status__in=("created", "utr_review"), amount=amount).first()
     if txn is None:
         txn = PaymentTransaction.objects.create(
             purpose="pay_dues", provider=profile, amount=amount,
             order_id=_order_id("DUES"), is_test=gateway_is_test(),
-            note="TEST payment" if gateway_is_test() else "")
-    qr = (f"upi://pay?pa={'demo@invalid' if txn.is_test else 'nammawork@upi'}"
-          f"&pn=NammaWork{' - TEST' if txn.is_test else ''}&am={amount}&cu=INR&tn={txn.order_id}")
+            note="TEST payment - UPI ID not configured" if gateway_is_test() else "UPI dues")
+    txn.is_test = gateway_is_test()
     return JsonResponse({"order_id": txn.order_id, "amount": str(amount),
-                         "qr_payload": qr, "test_mode": txn.is_test,
-                         "message": "TEST MODE - no real money" if txn.is_test else ""})
+                         "qr_payload": upi_qr_payload(amount, txn.order_id),
+                         "test_mode": txn.is_test, "upi_configured": upi_configured(),
+                         "status": txn.status,
+                         "message": ("TEST MODE - NammaWork UPI ID not set yet"
+                                     if txn.is_test else
+                                     "Pay by UPI, then submit the UTR. "
+                                     "Dues clear after verification.")})
 
 
 @csrf_exempt
@@ -55,6 +66,9 @@ def provider_payout_request(request):
     profile, err = _require_provider(request)
     if err:
         return err
+    limited = rate_limited(request, "payout", 10, 3600, identifier=str(profile.id))
+    if limited:
+        return limited
     data = _body(request)
     try:
         amount = money(Decimal(str(data.get("amount", ""))))
@@ -121,7 +135,7 @@ def provider_earnings_detail(request):
         "entries": [{"type": e.entry_type, "amount": str(e.amount), "note": e.note,
                      "booking": e.booking.ref_code if e.booking else None,
                      "created_at": e.created_at.isoformat()}
-                    for e in profile.wallet_entries.all()[:50]],
+                    for e in profile.wallet_entries.select_related("booking")[:50]],
     })
 
 
@@ -141,11 +155,12 @@ def admin_finance(request):
     dues = (WalletEntry.objects.values("provider_id", "provider__display_name")
             .annotate(balance=Sum("amount")).filter(balance__lt=0))
     return JsonResponse({
-        "test_mode": gateway_is_test(),
+        "test_mode": gateway_is_test(), "upi_configured": upi_configured(),
         "payments": [{"order_id": t.order_id, "purpose": t.purpose,
                       "amount": str(t.amount), "status": t.status,
                       "booking": t.booking.ref_code if t.booking else None,
                       "worker": t.provider.display_name if t.provider else None,
+                      "utr": t.utr, "verification_method": t.verification_method,
                       "test": t.is_test, "date": t.created_at.isoformat()}
                      for t in txns],
         "commission_total": str(Booking.objects.filter(status="completed").aggregate(
@@ -302,30 +317,101 @@ def admin_correction(request):
                          "wallet_balance": str(wallet_balance(profile))})
 
 
+# ---------------------------------------------------------------- UPI UTR
+def _utr_response(txn):
+    return JsonResponse({
+        "order_id": txn.order_id, "status": txn.status, "utr": txn.utr,
+        "amount": str(txn.amount),
+        "message": "UTR submitted. Payment stays pending until NammaWork "
+                   "verifies it in the bank. Job completes only after that."})
+
+
 @csrf_exempt
 @require_POST
-def provider_simulate_test_payment(request, ref):
-    """TEST MODE ONLY: simulate gateway webhook so the flow can be tested
-    without real keys. Disabled automatically when real gateway key is set.
-    Goes through the same signed webhook path as a real gateway."""
-    from .payments import gateway_is_test as _is_test, sign_webhook, payment_webhook
-    if not _is_test():
-        return JsonResponse({"error": "Test simulation is disabled in live mode"},
-                            status=403)
+def booking_submit_utr(request, ref):
+    """Customer (phone must match booking) or assigned worker submits UTR."""
+    data = _body(request)
+    limited = rate_limited(request, "submit_utr", 10, 600, identifier=ref)
+    if limited:
+        return limited
+    booking = Booking.objects.select_related("provider").filter(ref_code=ref).first()
+    if booking is None:
+        return JsonResponse({"error": "booking not found"}, status=404)
+    profile, _err = _require_provider(request)
+    is_worker = profile is not None and booking.provider_id == profile.id
+    import re
+    phone = re.sub(r"\D", "", str(data.get("phone", "")))
+    is_customer = bool(phone) and \
+        re.sub(r"\D", "", booking.customer_phone)[-10:] == phone[-10:]
+    if not (is_worker or is_customer):
+        return JsonResponse({"error": "booking not found"}, status=404)
+    txn = (PaymentTransaction.objects.filter(
+        booking=booking, purpose="online_job",
+        status__in=("created", "utr_review")).order_by("-created_at").first())
+    if txn is None:
+        return JsonResponse(
+            {"error": "No pending UPI payment for this job. "
+                      "Worker must request online payment first."}, status=400)
+    ok, err = submit_utr(txn, data.get("utr", ""))
+    if not ok:
+        return JsonResponse({"error": err}, status=400)
+    return _utr_response(txn)
+
+
+@csrf_exempt
+@require_POST
+def provider_dues_submit_utr(request):
     profile, err = _require_provider(request)
     if err:
         return err
+    limited = rate_limited(request, "submit_utr", 10, 600,
+                           identifier=str(profile.id))
+    if limited:
+        return limited
+    data = _body(request)
     txn = (PaymentTransaction.objects.filter(
-        booking__ref_code=ref, booking__provider=profile,
-        purpose="online_job", status="created").first())
+        provider=profile, purpose="pay_dues",
+        status__in=("created", "utr_review")).order_by("-created_at").first())
     if txn is None:
-        return JsonResponse({"error": "No pending online payment for this job. "
-                                      "Tap Request Online Payment first."}, status=400)
-    body = json.dumps({"order_id": txn.order_id,
-                       "gateway_txn_id": f"test-{txn.order_id}",
-                       "status": "paid", "amount": str(txn.amount)}).encode()
-    from django.test import RequestFactory
-    req = RequestFactory().post("/api/v1/payments/webhook/", data=body,
-                                content_type="application/json",
-                                HTTP_X_SIGNATURE=sign_webhook(body))
-    return payment_webhook(req)
+        return JsonResponse({"error": "No pending dues payment. Tap Pay dues first."},
+                            status=400)
+    ok, err = submit_utr(txn, data.get("utr", ""))
+    if not ok:
+        return JsonResponse({"error": err}, status=400)
+    return _utr_response(txn)
+
+
+@csrf_exempt
+@require_POST
+def admin_verify_utr(request, order_id):
+    """Finance verifies UTR against bank statement, then marks paid.
+
+    action=paid (only after seeing the money) or action=rejected
+    (UTR wrong/not received -> back to created so payer can resubmit).
+    """
+    user = _finance_user(request)
+    if user is None:
+        return request._finance_err
+    data = _body(request)
+    action = str(data.get("action", "paid"))
+    txn = PaymentTransaction.objects.filter(order_id=order_id).first()
+    if txn is None:
+        return JsonResponse({"error": "payment not found"}, status=404)
+    if action == "rejected":
+        if txn.status == "paid":
+            return JsonResponse({"error": "already verified paid"}, status=400)
+        txn.status = "created"
+        txn.utr = None
+        txn.save(update_fields=["status", "utr", "updated_at"])
+        audit(user, "utr_rejected", "payment", txn.order_id, "")
+        return JsonResponse({"order_id": txn.order_id, "status": txn.status})
+    if action != "paid":
+        return JsonResponse({"error": "action must be paid or rejected"}, status=400)
+    if txn.status not in ("utr_review", "paid"):
+        return JsonResponse(
+            {"error": "No UTR submitted for this payment yet"}, status=400)
+    txn, duplicate = verify_utr_paid(txn, method="manual_utr")
+    audit(user, "utr_verified_paid", "payment", txn.order_id,
+          f"UTR={txn.utr} amount={txn.amount}")
+    return JsonResponse({"order_id": txn.order_id, "status": txn.status,
+                         "utr": txn.utr, "duplicate": duplicate})

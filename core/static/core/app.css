@@ -128,3 +128,27 @@ nav.bottom button.active{color:#fff;background:linear-gradient(135deg,var(--gree
 nav.bottom.pro button.active{background:linear-gradient(135deg,var(--navy2),var(--navy));
   box-shadow:0 8px 18px rgba(11,42,74,.3)}
 nav.bottom .icon{display:block;font-size:21px;margin-bottom:2px}
+
+/* Skeleton loaders (fixed height = no layout shift while loading) */
+.skeleton{background:#fff;border-radius:22px;padding:18px;margin:14px 0;box-shadow:var(--shadow-sm)}
+.skeleton .sk{height:16px;border-radius:8px;margin:10px 0;background:linear-gradient(90deg,#e8edf3 25%,#f4f7fa 50%,#e8edf3 75%);background-size:200% 100%;animation:sk 1.2s infinite}
+.skeleton .sk.w40{width:40%}.skeleton .sk.w70{width:70%}
+@keyframes sk{to{background-position:-200% 0}}
+@media (prefers-reduced-motion:reduce){.skeleton .sk{animation:none}.view{animation:none}}
+img{max-width:100%}
+
+/* Toast messages: floating, auto-hide handled in JS */
+.msg{position:sticky;top:12px;z-index:30;box-shadow:var(--shadow)}
+/* Clear form errors */
+input[aria-invalid="true"],select[aria-invalid="true"],textarea[aria-invalid="true"]{border-color:#e11d48;box-shadow:0 0 0 4px rgba(225,29,72,.14)}
+.field-error{color:#be123c;font-size:13px;font-weight:650;margin:6px 2px 0}
+/* Dark mode follows phone setting */
+@media (prefers-color-scheme:dark){
+  :root{--ink:#e8eef6;--muted:#9fb0c3;--bg:#0c1420;--card:#16202f;--line:#263448;
+    --shadow:0 10px 30px rgba(0,0,0,.45);--shadow-sm:0 4px 14px rgba(0,0,0,.35)}
+  body{background:#0c1420}
+  input,select,textarea{background:#101a28;color:var(--ink)}
+  .empty,.skeleton{background:var(--card)}
+  .btn.secondary{background:var(--card);color:var(--ink)}
+  nav.bottom{background:rgba(22,32,47,.94)}
+}

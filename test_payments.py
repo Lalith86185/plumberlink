@@ -1,6 +1,7 @@
 """Worker payment system tests. Run: ./venv/bin/python test_payments.py"""
 import json
 import os
+os.environ.setdefault("UPI_GATEWAY_WEBHOOK_SECRET", "test-webhook-secret")
 from decimal import Decimal
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "plumberlink.settings")
@@ -107,6 +108,42 @@ r = c.post(f"/api/v1/provider/bookings/{b2.ref_code}/status/",
            data=json.dumps({"status": "completed", "payment_method": "online"}),
            content_type="application/json")
 check("complete after payment", r.status_code == 200)
+
+# 2b manual UTR: claim alone does not pay; finance verify does
+b2u = make_booking()
+r = c.post(f"/api/v1/provider/bookings/{b2u.ref_code}/request-payment/",
+           data="{}", content_type="application/json")
+utr_order = r.json()["order_id"]
+cust = Client(HTTP_HOST="localhost")
+r = cust.post(f"/api/v1/bookings/{b2u.ref_code}/submit-utr/",
+              data=json.dumps({"utr": "123456789012", "phone": "9000000002"}),
+              content_type="application/json")
+b2u.refresh_from_db()
+check("UTR submit stays pending", r.status_code == 200
+      and r.json()["status"] == "utr_review" and b2u.payment_status == "pending")
+r = c.post(f"/api/v1/provider/bookings/{b2u.ref_code}/status/",
+           data=json.dumps({"status": "completed", "payment_method": "online"}),
+           content_type="application/json")
+check("complete blocked on UTR claim alone", r.status_code == 403)
+r = cust.post(f"/api/v1/bookings/{b2u.ref_code}/submit-utr/",
+              data=json.dumps({"utr": "123456789012", "phone": "9000000002"}),
+              content_type="application/json")
+check("same UTR resubmit ok (same txn)", r.status_code == 200)
+fin = Client(HTTP_HOST="localhost"); fin.force_login(staff)
+bal_before = wallet_balance(worker)
+r = fin.post(f"/api/v1/admin/payments/{utr_order}/verify-utr/",
+             data=json.dumps({"action": "paid"}), content_type="application/json")
+b2u.refresh_from_db()
+check("finance UTR verify marks paid + earning",
+      r.status_code == 200 and b2u.payment_status == "paid"
+      and wallet_balance(worker) == bal_before + Decimal("400.00"))
+r = fin.post(f"/api/v1/admin/payments/{utr_order}/verify-utr/",
+             data=json.dumps({"action": "paid"}), content_type="application/json")
+check("UTR verify idempotent", r.json().get("duplicate") is True
+      and wallet_balance(worker) == bal_before + Decimal("400.00"))
+# reverse the credit so later balance checks stay as written
+WalletEntry.objects.create(provider=worker, entry_type="correction",
+                           amount=Decimal("-400"), note="test reverse UTR credit")
 
 # 3 failed payment
 b3 = make_booking()

@@ -48,7 +48,8 @@ Admin web ────┘            │                                   Redis
 - **Auth:** phone OTP for customer + pro apps (India-first), JWT access +
   refresh tokens; admin web = email/password + 2FA + role permissions
   (Super Admin, Operations, Support, Finance — least privilege).
-- **Payments (later):** Razorpay/UPI, webhooks verified server-side,
+- **Payments:** free UPI QR + UTR verification (manual finance check, or
+  self-hosted open-source UPI Gateway signed webhook),
   idempotency keys so a double-tap never double-charges.
 - **Observability:** structured logs, error tracking (Sentry), uptime and
   DB slow-query alerts from day one of real traffic.

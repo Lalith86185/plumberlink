@@ -1,18 +1,24 @@
-"""NammaWork worker payment system.
+"""NammaWork UPI payment system (free, no payment-gateway commission).
 
-Rules (owner spec, 2026-12-25):
+Flow: dynamic UPI QR / upi://pay intent for the exact amount with the
+order id as transaction reference -> payer pays in any UPI app -> payer
+submits the UTR -> payment stays PENDING (utr_review) -> marked paid
+only when (a) finance/admin verifies the UTR against the bank statement,
+or (b) a signed webhook arrives from the self-hosted open-source UPI
+Gateway (github.com/mynkdev-21/upi-gateway, Laravel/MySQL, separate
+hosting) if UPI_GATEWAY_WEBHOOK_SECRET is configured. A customer claim
+alone NEVER marks a payment paid and never completes a job.
+
 - Commission % set by admin (PlatformSettings, default 20), saved per booking.
 - Cash: worker keeps cash, commission deducted from wallet (-20%).
-- Online: QR exact amount on worker page only; ONLY verified gateway
-  webhook marks paid; then worker earning (80%) credited to wallet.
+- Verified UPI: worker earning (80% + materials) credited to wallet.
 - Wallet + = NammaWork owes worker; - = worker owes commission.
-  Due > Rs.500 blocks accepting new jobs. Pay-dues via gateway webhook.
-- Payout: min Rs.100 to UPI, amount held at request, finance pays + UTR.
-- Ledger entries are never edited/deleted; corrections are new entries
-  with a reason.
-- Test mode until real gateway keys are set: PAYMENT_GATEWAY_KEY env.
-  Webhook HMAC secret: PAYMENT_WEBHOOK_SECRET env (test default below,
-  clearly labelled; test money is never shown as real).
+  Due over the limit blocks accepting new jobs. Pay-dues via same UPI flow.
+- Payout: min Rs.100 to worker UPI, held at request, finance pays + UTR.
+- Ledger entries are never edited/deleted; corrections are new entries.
+- NammaWork UPI ID: NAMMAWORK_UPI_ID env or PlatformSettings.upi_id.
+  Until the owner sets it, QR uses demo@invalid and is labelled TEST —
+  no real money can be collected and nothing is shown as real.
 """
 import hashlib
 import hmac
@@ -30,18 +36,48 @@ from .models import Booking, PaymentTransaction, PayoutRequest, PlatformSettings
 
 WALLET_DUE_LIMIT = Decimal("100")
 MIN_PAYOUT = Decimal("100")
-TEST_WEBHOOK_SECRET = "nammawork-test-webhook-secret"
+def nammawork_upi_id():
+    env = os.environ.get("NAMMAWORK_UPI_ID", "").strip()
+    if env:
+        return env
+    try:
+        return (PlatformSettings.get().upi_id or "").strip()
+    except Exception:
+        return ""
+
+
+def upi_payee_name():
+    env = os.environ.get("NAMMAWORK_UPI_NAME", "").strip()
+    if env:
+        return env
+    try:
+        return (PlatformSettings.get().upi_payee_name or "NammaWork").strip()
+    except Exception:
+        return "NammaWork"
+
+
+def upi_configured():
+    return bool(nammawork_upi_id())
 
 
 def gateway_is_test():
-    key = os.environ.get("RAZORPAY_KEY_ID", "")
-    if key:
-        return key.startswith("rzp_test_")
-    return not os.environ.get("PAYMENT_GATEWAY_KEY")
+    """True until a real NammaWork UPI ID is configured (demo QR only)."""
+    return not upi_configured()
 
 
 def webhook_secret():
-    return os.environ.get("PAYMENT_WEBHOOK_SECRET", TEST_WEBHOOK_SECRET)
+    """Signed-webhook secret for the self-hosted UPI gateway. No default:
+    without it the webhook endpoint refuses every call."""
+    return (os.environ.get("UPI_GATEWAY_WEBHOOK_SECRET", "")
+            or os.environ.get("PAYMENT_WEBHOOK_SECRET", ""))
+
+
+def upi_qr_payload(amount, order_id):
+    from urllib.parse import quote
+    pa = nammawork_upi_id() or "demo@invalid"
+    pn = upi_payee_name() + (" - TEST" if gateway_is_test() else "")
+    return (f"upi://pay?pa={quote(pa)}&pn={quote(pn)}&am={money(amount)}"
+            f"&cu=INR&tn={quote(order_id)}&tr={quote(order_id)}")
 
 
 def commission_percent():
@@ -89,15 +125,15 @@ def create_online_payment(booking):
                                 "updated_at"])
     total = money(booking.final_amount + (booking.material_amount or 0))
     txn = PaymentTransaction.objects.filter(
-        booking=booking, purpose="online_job", status="created").first()
+        booking=booking, purpose="online_job",
+        status__in=("created", "utr_review")).first()
     if txn is None:
         txn = PaymentTransaction.objects.create(
             purpose="online_job", booking=booking, provider=booking.provider,
             amount=total, order_id=_order_id("NMW"), is_test=gateway_is_test(),
-            note="TEST payment" if gateway_is_test() else "")
-    qr = (f"upi://pay?pa={'demo@invalid' if txn.is_test else 'nammawork@upi'}"
-          f"&pn=NammaWork{' - TEST' if txn.is_test else ''}&am={total}&cu=INR&tn={txn.order_id}")
-    return txn, qr
+            note="TEST payment - UPI ID not configured" if gateway_is_test() else "UPI")
+    txn.is_test = gateway_is_test()
+    return txn, upi_qr_payload(total, txn.order_id)
 
 
 @transaction.atomic
@@ -115,7 +151,7 @@ def complete_cash(booking):
 
 
 def _apply_paid_txn(txn):
-    """Called only from verified webhook. Idempotent via status + ledger
+    """Called only after UTR/gateway verification. Idempotent via status + ledger
     get_or_create."""
     if txn.purpose == "online_job" and txn.booking_id:
         b = Booking.objects.select_for_update().get(pk=txn.booking_id)
@@ -143,6 +179,10 @@ def _apply_paid_txn(txn):
 def payment_webhook(request):
     """Gateway webhook. Body JSON: {order_id, gateway_txn_id, status,
     amount}. Header X-Signature: hex HMAC-SHA256 of raw body."""
+    if not webhook_secret():
+        return JsonResponse(
+            {"error": "UPI gateway webhook is not configured on this server"},
+            status=503)
     raw = request.body or b""
     sig = request.headers.get("X-Signature", "")
     expected = hmac.new(webhook_secret().encode(), raw, hashlib.sha256).hexdigest()
@@ -175,11 +215,45 @@ def payment_webhook(request):
             return JsonResponse({"ok": True, "duplicate": True})
         txn.status = "paid"
         txn.gateway_txn_id = gw
-        txn.save(update_fields=["status", "gateway_txn_id", "updated_at"])
+        txn.verification_method = "upi_gateway"
+        if data.get("utr") and not txn.utr:
+            txn.utr = str(data["utr"])[:40]
+        txn.save(update_fields=["status", "gateway_txn_id", "utr",
+                                "verification_method", "updated_at"])
         _apply_paid_txn(txn)
     return JsonResponse({"ok": True, "status": "paid", "test": txn.is_test})
 
 
+def submit_utr(txn, utr):
+    """Record payer-submitted UTR. Returns (ok, error). Stays pending."""
+    import re
+    utr = re.sub(r"[^A-Za-z0-9]", "", str(utr or "")).upper()
+    if not (8 <= len(utr) <= 22):
+        return False, "Enter the UTR / transaction ID from your UPI app"
+    if txn.status == "paid":
+        return False, "This payment is already verified as paid"
+    clash = PaymentTransaction.objects.filter(utr=utr).exclude(pk=txn.pk).exists()
+    if clash:
+        return False, "This UTR is already used for another payment"
+    txn.utr = utr
+    txn.status = "utr_review"
+    txn.save(update_fields=["utr", "status", "updated_at"])
+    return True, ""
+
+
+@transaction.atomic
+def verify_utr_paid(txn, method="manual_utr"):
+    """Finance verified UTR in bank (or gateway). Idempotent."""
+    txn = PaymentTransaction.objects.select_for_update().get(pk=txn.pk)
+    if txn.status == "paid":
+        return txn, True
+    txn.status = "paid"
+    txn.verification_method = method
+    txn.save(update_fields=["status", "verification_method", "updated_at"])
+    _apply_paid_txn(txn)
+    return txn, False
+
+
 def sign_webhook(body_bytes):
-    """Helper for tests / test-mode simulator."""
+    """Helper for tests (signs with the configured webhook secret)."""
     return hmac.new(webhook_secret().encode(), body_bytes, hashlib.sha256).hexdigest()

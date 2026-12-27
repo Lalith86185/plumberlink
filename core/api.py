@@ -26,14 +26,16 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .models import (Notification, AICallNote, Booking, CustomerProfile, Locality, ProviderProfile, Service,
                      ServiceCategory)
+from .ratelimit import rate_limited
 
 MAX_PAGE_SIZE = 50
 
 # Valid booking status moves a professional may make (happy path + reject).
 PRO_TRANSITIONS = {
     Booking.STATUS_REQUESTED: {Booking.STATUS_ACCEPTED, Booking.STATUS_REJECTED},
-    Booking.STATUS_ACCEPTED: {Booking.STATUS_ON_THE_WAY, Booking.STATUS_CANCELLED},
-    Booking.STATUS_ON_THE_WAY: {Booking.STATUS_IN_PROGRESS},
+    Booking.STATUS_ACCEPTED: {Booking.STATUS_REACHED, Booking.STATUS_CANCELLED},
+    Booking.STATUS_ON_THE_WAY: {Booking.STATUS_REACHED},  # legacy bookings
+    Booking.STATUS_REACHED: {Booking.STATUS_IN_PROGRESS},
     Booking.STATUS_IN_PROGRESS: {Booking.STATUS_COMPLETED},
     Booking.STATUS_COMPLETED: set(),
     Booking.STATUS_REJECTED: set(),
@@ -117,7 +119,7 @@ def _provider_json(p):
         "live_lng": round(p.longitude, 2) if p.longitude is not None else None,
         "location_live": _location_is_live(p),
         "distance_km": getattr(p, "_distance_km", None),
-        "categories": [c.slug for c in p.categories],
+        "categories": _category_slugs(p),
         "areas": [a.slug for a in p.areas.all()],
         "services": [
             {"slug": ps.service.slug, "name": ps.service.name,
@@ -126,6 +128,22 @@ def _provider_json(p):
             for ps in p.offered_services.all()
         ],
     }
+
+
+def _category_slugs(p):
+    """Category slugs without an extra query when services are prefetched.
+
+    p.categories (model property) queries per provider — an N+1 on search.
+    """
+    cache = getattr(p, "_prefetched_objects_cache", {}) or {}
+    if "offered_services" in cache:
+        seen = []
+        for ps in cache["offered_services"]:
+            slug = ps.service.category.slug
+            if slug not in seen:
+                seen.append(slug)
+        return seen
+    return [c.slug for c in p.categories]
 
 
 def _provider_me_json(p):
@@ -156,7 +174,7 @@ def _service_json(s):
             "excluded": s.excluded.splitlines() if s.excluded else []}
 
 
-def _booking_json(b):
+def _booking_json(b, include_start_code=False):
     return {
         "ref_code": b.ref_code,
         "status": b.status,
@@ -171,8 +189,10 @@ def _booking_json(b):
         "notes": b.notes,
         "latitude": b.latitude,
         "longitude": b.longitude,
-        "worker_latitude": b.provider.latitude if b.status in ("requested","accepted","on_the_way","in_progress") else None,
-        "worker_longitude": b.provider.longitude if b.status in ("requested","accepted","on_the_way","in_progress") else None,
+        "worker_latitude": b.provider.latitude if b.status in ("requested","accepted","on_the_way","reached","in_progress") else None,
+        "worker_longitude": b.provider.longitude if b.status in ("requested","accepted","on_the_way","reached","in_progress") else None,
+        # Start code goes ONLY to the customer, never to the worker app.
+        "start_code": (b.start_code if include_start_code and b.status == "reached" else None),
         "worker_location_updated_at": b.provider.location_updated_at.isoformat() if b.provider.location_updated_at else None,
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
@@ -189,18 +209,35 @@ def _booking_json(b):
 
 @require_GET
 def health(request):
-    return JsonResponse({"status": "ok", "service": "nammawork-api", "version": "v1"})
+    """Liveness (fast). ?deep=1 also checks the DB (readiness)."""
+    from .flags import enabled
+    data = {"status": "ok", "service": "nammawork-api", "version": "v1",
+            "features": {"upi_manual": enabled("upi_manual")}}
+    if request.GET.get("deep") == "1":
+        from django.db import connection
+        try:
+            with connection.cursor() as cur:
+                cur.execute("SELECT 1")
+            data["database"] = "ok"
+        except Exception:
+            return JsonResponse({**data, "status": "degraded",
+                                 "database": "error"}, status=503)
+    return JsonResponse(data)
 
 
 @require_GET
 def categories(request):
-    """Customer app home screen. Rarely changes -> clients/CDN may cache."""
-    qs = (ServiceCategory.objects.filter(active=True)
-          .prefetch_related("services").order_by("sort_order", "name"))
-    data = [{
-        "slug": c.slug, "name": c.name, "icon": c.icon, "tagline": c.tagline,
-        "services": [_service_json(s) for s in c.services.all() if s.active],
-    } for c in qs]
+    """Customer app home screen. Rarely changes -> cached 5 min server-side."""
+    from django.core.cache import cache
+    data = cache.get("api:categories")
+    if data is None:
+        qs = (ServiceCategory.objects.filter(active=True)
+              .prefetch_related("services").order_by("sort_order", "name"))
+        data = [{
+            "slug": c.slug, "name": c.name, "icon": c.icon, "tagline": c.tagline,
+            "services": [_service_json(s) for s in c.services.all() if s.active],
+        } for c in qs]
+        cache.set("api:categories", data, timeout=300)
     resp = JsonResponse({"results": data})
     resp["Cache-Control"] = "public, max-age=300"
     return resp
@@ -208,9 +245,13 @@ def categories(request):
 
 @require_GET
 def localities(request):
-    qs = Locality.objects.filter(active=True).order_by("city", "name")
-    resp = JsonResponse({"results": [
-        {"slug": loc.slug, "name": loc.name, "city": loc.city} for loc in qs]})
+    from django.core.cache import cache
+    data = cache.get("api:localities")
+    if data is None:
+        qs = Locality.objects.filter(active=True).order_by("city", "name")
+        data = [{"slug": loc.slug, "name": loc.name, "city": loc.city} for loc in qs]
+        cache.set("api:localities", data, timeout=300)
+    resp = JsonResponse({"results": data})
     resp["Cache-Control"] = "public, max-age=300"
     return resp
 
@@ -265,7 +306,7 @@ def provider_detail(request, pk):
     return JsonResponse(_provider_json(p))
 
 
-@csrf_exempt  # guest booking from apps; replace with OTP/JWT + rate limit at launch
+@csrf_exempt  # guest booking from apps; rate-limited + idempotent below
 @require_POST
 def booking_create(request):
     try:
@@ -276,6 +317,19 @@ def booking_create(request):
     name = str(data.get("customer_name", "")).strip()
     phone = re.sub(r"\D", "", str(data.get("customer_phone", "")))
     provider_id = data.get("provider_id")
+    limited = rate_limited(request, "booking_create", 20, 3600, identifier=phone[-10:])
+    if limited:
+        return limited
+    idem = str(request.headers.get("Idempotency-Key")
+               or data.get("idempotency_key") or "").strip()[:64]
+    if idem and not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", idem):
+        return JsonResponse({"error": "invalid idempotency key"}, status=400)
+    if idem:
+        existing = (Booking.objects.select_related("provider", "service", "locality")
+                    .filter(idempotency_key=idem).first())
+        if existing is not None:
+            return JsonResponse({**_booking_json(existing),
+                                 "idempotent_replay": True}, status=200)
     if not name or not (10 <= len(phone) <= 15) or not provider_id:
         return JsonResponse(
             {"error": "customer_name, valid customer_phone and provider_id required"},
@@ -308,17 +362,28 @@ def booking_create(request):
     if data.get("locality_slug"):
         locality = Locality.objects.filter(slug=data["locality_slug"], active=True).first()
 
-    booking = Booking.objects.create(
-        provider=provider, customer_name=name, customer_phone=phone,
-        service=service, locality=locality,
-        area_detail=str(data.get("area_detail", ""))[:200],
-        latitude=(float(data["latitude"]) if data.get("latitude") is not None else None),
-        longitude=(float(data["longitude"]) if data.get("longitude") is not None else None),
-        preferred_time=str(data.get("preferred_time", ""))[:40],
-        preferred_date=(data.get("preferred_date") or None),
-        notes=str(data.get("notes", ""))[:1000],
-        customer=request.user if request.user.is_authenticated else None,
-    )
+    try:
+        booking = Booking.objects.create(
+            idempotency_key=idem or None,
+            provider=provider, customer_name=name, customer_phone=phone,
+            service=service, locality=locality,
+            area_detail=str(data.get("area_detail", ""))[:200],
+            latitude=(float(data["latitude"]) if data.get("latitude") is not None else None),
+            longitude=(float(data["longitude"]) if data.get("longitude") is not None else None),
+            preferred_time=str(data.get("preferred_time", ""))[:40],
+            preferred_date=(data.get("preferred_date") or None),
+            notes=str(data.get("notes", ""))[:1000],
+            customer=request.user if request.user.is_authenticated else None,
+        )
+    except Exception:
+        # Unique idempotency_key race: the first request won, return it.
+        if idem:
+            existing = (Booking.objects.select_related("provider", "service", "locality")
+                        .filter(idempotency_key=idem).first())
+            if existing is not None:
+                return JsonResponse({**_booking_json(existing),
+                                     "idempotent_replay": True}, status=200)
+        raise
     _notify("worker", "🆕 New job request", f"{booking.service.name if booking.service else 'Service'} · {name} · {booking.ref_code}", provider=provider, booking_ref=booking.ref_code)
     _notify("customer", "✅ Booking placed", f"{booking.ref_code} · Professional will accept soon", phone=phone, booking_ref=booking.ref_code)
     return JsonResponse(_booking_json(booking), status=201)
@@ -333,7 +398,7 @@ def booking_track(request, ref):
     if booking is None or not phone or \
             re.sub(r"\D", "", booking.customer_phone)[-10:] != phone[-10:]:
         return JsonResponse({"error": "booking not found"}, status=404)
-    return JsonResponse(_booking_json(booking))
+    return JsonResponse(_booking_json(booking, include_start_code=True))
 
 
 def _make_token(user):
@@ -492,7 +557,7 @@ def digilocker_start(request):
         status=501)
 
 
-@csrf_exempt  # app login; add rate-limiting + OTP/JWT before public launch
+@csrf_exempt  # app login; rate-limited below
 @require_POST
 def provider_login(request):
     """Pro app login. Only approved professional accounts may enter."""
@@ -500,6 +565,10 @@ def provider_login(request):
         data = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
+    limited = rate_limited(request, "provider_login", 10, 300,
+                           identifier=str(data.get("username", "")).strip().lower())
+    if limited:
+        return limited
     user = authenticate(request, username=str(data.get("username", "")).strip(),
                         password=str(data.get("password", "")))
     if user is None:
@@ -639,9 +708,23 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
             status=403)
+    if new_status == "in_progress":
+        entered = str(data.get("start_code", "")).strip()
+        if not booking.start_code or entered != booking.start_code:
+            return JsonResponse(
+                {"error": "Wrong 4-digit code. Ask the customer for the code shown in their app."},
+                status=403)
     booking.status = new_status
-    booking.save(update_fields=["status", "updated_at"])
-    _labels={"accepted":"✅ Professional accepted your job","on_the_way":"🛵 Professional is on the way","in_progress":"🔧 Service started","completed":"🎉 Job completed","rejected":"❌ Professional cannot take this job","cancelled":"Booking cancelled"}
+    update_fields = ["status", "updated_at"]
+    if new_status == "reached":
+        import secrets as _secrets
+        booking.start_code = f"{_secrets.randbelow(9000) + 1000}"
+        update_fields.append("start_code")
+    if new_status == "in_progress":
+        booking.start_code = ""
+        update_fields.append("start_code")
+    booking.save(update_fields=update_fields)
+    _labels={"accepted":"✅ Professional accepted your job","reached":"📍 Professional reached your location. Tell him the 4-digit code shown in your app to start the service.","in_progress":"🔧 Service started","completed":"🎉 Job completed","rejected":"❌ Professional cannot take this job","cancelled":"Booking cancelled"}
     if new_status in _labels:
         _notify("customer", _labels[new_status], booking.ref_code, phone=booking.customer_phone, booking_ref=booking.ref_code)
     if new_status == "completed":
@@ -803,6 +886,9 @@ def customer_login(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
     phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
+    limited = rate_limited(request, "customer_login", 10, 300, identifier=phone)
+    if limited:
+        return limited
     user = authenticate(request, username="cust_" + phone,
                         password=str(data.get("password", "")))
     if user is None or getattr(user, "customer_profile", None) is None:
@@ -927,6 +1013,9 @@ def customer_otp_send(request):
     phone = re.sub(r"\D", "", str(data.get("phone", "")))[-10:]
     if len(phone) != 10:
         return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
+    limited = rate_limited(request, "otp_send", 5, 600, identifier=phone)
+    if limited:
+        return limited
     cid, token, err = _mc_token()
     if err:
         return JsonResponse({"error": err}, status=502)
@@ -956,6 +1045,9 @@ def customer_otp_verify(request):
     except Exception:
         return JsonResponse({"error": "OTP expired. Tap Send OTP again."}, status=401)
     phone, vid = payload["phone"], payload["vid"]
+    limited = rate_limited(request, "otp_verify", 10, 600, identifier=phone)
+    if limited:
+        return limited
     cid, token, err = _mc_token()
     if err:
         return JsonResponse({"error": err}, status=502)
@@ -997,6 +1089,9 @@ def customer_direct_login(request):
         return JsonResponse({"error": "enter valid 10-digit mobile number"}, status=400)
     if not name:
         return JsonResponse({"error": "enter your name"}, status=400)
+    limited = rate_limited(request, "direct_login", 20, 3600, identifier=phone)
+    if limited:
+        return limited
     profile = CustomerProfile.objects.filter(phone=phone).select_related("user").first()
     if profile is not None and profile.is_blocked:
         return JsonResponse(
@@ -1041,7 +1136,7 @@ def customer_bookings(request):
           .order_by("-created_at")[:100])
     ongoing, previous = [], []
     for b in qs:
-        item = _booking_json(b)
+        item = _booking_json(b, include_start_code=True)
         if b.status in ("completed", "cancelled", "rejected"):
             previous.append(item)
         else:
@@ -1072,8 +1167,9 @@ def _settle_booking_payment(booking, method):
 @require_POST
 def customer_pay_booking(request, ref):
     return JsonResponse(
-        {"error": "Online payment is confirmed only by the payment gateway. "
-                  "Please pay using the QR shown on the professional's page."},
+        {"error": "Pay using the UPI QR shown on the professional's page, "
+                  "then submit the UTR. Payment is confirmed only after "
+                  "NammaWork verifies it."},
         status=403)
 
 
@@ -1086,7 +1182,7 @@ def provider_wallet(request):
     entries = [{"type": e.entry_type, "amount": str(e.amount), "note": e.note,
                 "booking": e.booking.ref_code if e.booking else None,
                 "created_at": e.created_at.isoformat()}
-               for e in profile.wallet_entries.all()[:50]]
+               for e in profile.wallet_entries.select_related("booking")[:50]]
     return JsonResponse({"balance": str(balance),
                          "commission_percent": str(__import__("core.payments", fromlist=["x"]).commission_percent()),
                          "due_limit": WALLET_DUE_LIMIT,
@@ -1145,9 +1241,14 @@ def provider_request_payment(request, ref):
     from .payments import create_online_payment
     txn, qr = create_online_payment(booking)
     d = _booking_json(booking)
+    from .payments import upi_configured
     d.update({"qr_payload": qr, "order_id": txn.order_id,
               "amount": str(txn.amount), "test_mode": txn.is_test,
-              "message": "TEST MODE - no real money" if txn.is_test else ""})
+              "upi_configured": upi_configured(), "payment_txn_status": txn.status,
+              "message": ("TEST MODE - NammaWork UPI ID not set yet, "
+                          "no real money" if txn.is_test else
+                          "Customer pays by UPI QR, then submits UTR. "
+                          "Complete only after verification.")})
     return JsonResponse(d)
 
 
@@ -1155,8 +1256,9 @@ def provider_request_payment(request, ref):
 @require_POST
 def provider_confirm_payment(request, ref):
     return JsonResponse(
-        {"error": "Payment can be confirmed only by the payment gateway. "
-                  "This page updates automatically when the customer pays."},
+        {"error": "Payment is confirmed only after NammaWork verifies "
+                  "the UTR in the bank (or UPI gateway webhook). "
+                  "Customer claim alone is not confirmation."},
         status=403)
 
 
@@ -1340,7 +1442,7 @@ def provider_kyc_status(request):
 @require_POST
 def kyc_verify_documents(request):
     """Registration document checks before account creation:
-    PAN format, bank IFSC live lookup (bank/branch), account format.
+    PAN format, bank IFSC format, account format.
     Full DigiLocker/PAN-name/penny-drop verification needs KYC aggregator key."""
     import urllib.request, urllib.error
     try:
@@ -1356,16 +1458,8 @@ def kyc_verify_documents(request):
     ifsc = re.sub(r"[^A-Za-z0-9]", "", str(data.get("bank_ifsc", ""))).upper()
     if not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", ifsc):
         return JsonResponse({"ok": False, "error": "IFSC code is not valid"}, status=400)
+    # IFSC format validated above; bank/branch lookup removed with the
+    # old gateway dependency. Admin verifies bank details manually.
     bank = branch = ""
-    try:
-        req = urllib.request.Request(f"https://ifsc.razorpay.com/{ifsc}",
-                                     headers={"User-Agent": "NammaWork"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            info = json.loads(r.read().decode())
-        bank, branch = info.get("BANK", ""), info.get("BRANCH", "")
-    except urllib.error.HTTPError:
-        return JsonResponse({"ok": False, "error": "IFSC code not found. Check IFSC."}, status=400)
-    except Exception:
-        pass  # network issue: format already valid, do not block registration
     return JsonResponse({"ok": True, "pan_valid": True, "bank": bank,
                          "branch": branch, "ifsc": ifsc})

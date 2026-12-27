@@ -47,6 +47,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "core.cors.CorsMiddleware",
+    "core.middleware.RequestLogMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -98,6 +99,10 @@ if _db_url.startswith(("postgres://", "postgresql://")):
         "PASSWORD": u.password,
         "HOST": u.hostname,
         "PORT": u.port or 5432,
+        # Connection pooling (persistent connections + health check).
+        # PgBouncer only when many workers/instances share one Postgres.
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
 
 AUTH_PASSWORD_VALIDATORS = [
@@ -132,9 +137,65 @@ LOGOUT_REDIRECT_URL = "/"
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# --- Password hashing: Argon2id first (argon2-cffi in requirements),
+# PBKDF2 kept so existing password hashes still verify and are upgraded
+# to Argon2id automatically on next successful login.
+try:
+    import argon2  # noqa: F401
+    PASSWORD_HASHERS = [
+        "django.contrib.auth.hashers.Argon2PasswordHasher",
+        "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+    ]
+except ImportError:  # local env without the package yet
+    PASSWORD_HASHERS = ["django.contrib.auth.hashers.PBKDF2PasswordHasher"]
+
+# --- Cache: in-process today (categories/localities + rate limits).
+# Point this at Redis when traffic needs shared cache across workers;
+# no application code changes needed (see PRODUCTION_READY_32.md).
+CACHES = {"default": {
+    "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+    "OPTIONS": {"MAX_ENTRIES": 2000},
+}}
+
+# --- Structured logs to stdout (Render captures them). One JSON line per
+# API request from core.middleware; no bodies/phone numbers/tokens.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"plain": {"format": "%(levelname)s %(name)s %(message)s"}},
+    "handlers": {"console": {"class": "logging.StreamHandler",
+                             "formatter": "plain"}},
+    "loggers": {
+        "nammawork.request": {"handlers": ["console"], "level": "INFO",
+                              "propagate": False},
+        "django.request": {"handlers": ["console"], "level": "WARNING",
+                           "propagate": False},
+    },
+}
+
+# Upload guardrails (Aadhaar/work photos): reject oversized bodies early.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 8 * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = 8 * 1024 * 1024
+
 # Static frontend (liveblog365) calls API cross-origin with credentials.
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = False  # frontend JS may need to read it; SameSite+Secure below
 if not DEBUG:
     SESSION_COOKIE_SAMESITE = "None"
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SAMESITE = "None"
     CSRF_COOKIE_SECURE = True
+    # Behind Render's HTTPS proxy.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SECURE_SSL_REDIRECT = os.environ.get("PLUMBERLINK_SSL_REDIRECT", "1") == "1"
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "same-origin"
+    X_FRAME_OPTIONS = "DENY"
+
+# Feature flags: comma-separated env, e.g. NAMMAWORK_FLAGS=upi_manual,ai_call
+# Default on: upi_manual. Turn a feature off in Render env without a deploy
+# of new code (restart only). Checked via core.flags.enabled().
+FEATURE_FLAGS = {f.strip() for f in os.environ.get(
+    "NAMMAWORK_FLAGS", "upi_manual").split(",") if f.strip()}

@@ -260,7 +260,8 @@ class ProviderService(models.Model):
 class Booking(models.Model):
     STATUS_REQUESTED = "requested"
     STATUS_ACCEPTED = "accepted"
-    STATUS_ON_THE_WAY = "on_the_way"
+    STATUS_ON_THE_WAY = "on_the_way"  # legacy, no longer used in apps
+    STATUS_REACHED = "reached"
     STATUS_IN_PROGRESS = "in_progress"
     STATUS_REJECTED = "rejected"
     STATUS_COMPLETED = "completed"
@@ -269,16 +270,20 @@ class Booking(models.Model):
         (STATUS_REQUESTED, "Requested"),
         (STATUS_ACCEPTED, "Accepted"),
         (STATUS_ON_THE_WAY, "On the way"),
+        (STATUS_REACHED, "Reached location"),
         (STATUS_IN_PROGRESS, "Service started"),
         (STATUS_REJECTED, "Rejected"),
         (STATUS_COMPLETED, "Completed"),
         (STATUS_CANCELLED, "Cancelled"),
     ]
     # Linear happy-path shown to customers as a timeline.
-    STATUS_FLOW = [STATUS_REQUESTED, STATUS_ACCEPTED, STATUS_ON_THE_WAY,
+    STATUS_FLOW = [STATUS_REQUESTED, STATUS_ACCEPTED, STATUS_REACHED,
                    STATUS_IN_PROGRESS, STATUS_COMPLETED]
 
     ref_code = models.CharField(max_length=16, unique=True, default=_default_ref_code)
+    # Client-generated key: a retried/double-tapped booking POST returns
+    # the same booking instead of creating a duplicate (idempotency).
+    idempotency_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
     provider = models.ForeignKey(ProviderProfile, on_delete=models.CASCADE, related_name="bookings")
     customer = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True,
                                  related_name="customer_bookings",
@@ -299,6 +304,9 @@ class Booking(models.Model):
                                       help_text="e.g. 'Morning', '2–4 PM'")
     notes = models.TextField(blank=True)
     status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=STATUS_REQUESTED)
+    # 4-digit start code shown only to the customer when the worker taps
+    # "Reached location"; worker enters it to start the service.
+    start_code = models.CharField(max_length=4, blank=True, default="")
     provider_notes = models.TextField(blank=True)
     final_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True,
                                        help_text="Amount the customer paid (filled at completion)")
@@ -449,6 +457,11 @@ class PlatformSettings(models.Model):
     subscription_monthly = models.DecimalField(max_digits=8, decimal_places=2, default=499.00)
     currency = models.CharField(max_length=8, default="INR")
     support_phone = models.CharField(max_length=20, blank=True)
+    # NammaWork's own UPI ID for customer/worker UPI payments. Blank until
+    # owner sets it (admin settings or NAMMAWORK_UPI_ID env). Never a
+    # personal phone number by default.
+    upi_id = models.CharField(max_length=80, blank=True)
+    upi_payee_name = models.CharField(max_length=80, blank=True, default="NammaWork")
 
     class Meta:
         verbose_name_plural = "platform settings"
@@ -568,19 +581,25 @@ class WalletEntry(models.Model):
 
 
 class PaymentTransaction(models.Model):
-    """Gateway payment (online job / pay dues / refund). Webhook is the only
-    thing that can mark it paid. gateway_txn_id unique = duplicate-safe."""
+    """UPI payment (online job / pay dues / refund). Marked paid only by
+    finance verifying the UTR against the bank, or a signed webhook from
+    the self-hosted UPI gateway. UTR/gateway id unique = duplicate-safe."""
     PURPOSE_CHOICES = [("online_job", "Online job"), ("pay_dues", "Pay dues"),
                        ("refund", "Refund")]
-    STATUS_CHOICES = [("created", "Created"), ("paid", "Paid"),
-                      ("failed", "Failed"), ("refunded", "Refunded")]
+    STATUS_CHOICES = [("created", "Created"), ("utr_review", "UTR submitted, verifying"),
+                      ("paid", "Paid"), ("failed", "Failed"),
+                      ("refunded", "Refunded")]
     purpose = models.CharField(max_length=12, choices=PURPOSE_CHOICES)
     booking = models.ForeignKey(Booking, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name="payment_transactions")
     provider = models.ForeignKey(ProviderProfile, on_delete=models.SET_NULL, null=True,
                                  blank=True, related_name="payment_transactions")
     amount = models.DecimalField(max_digits=10, decimal_places=2)
-    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="created")
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="created")
+    utr = models.CharField(max_length=40, unique=True, null=True, blank=True,
+                           help_text="Customer/worker-submitted UPI UTR, pending verification")
+    verification_method = models.CharField(max_length=20, blank=True,
+                                           help_text="manual_utr or upi_gateway")
     gateway_txn_id = models.CharField(max_length=80, unique=True, null=True, blank=True)
     order_id = models.CharField(max_length=80, unique=True)
     is_test = models.BooleanField(default=True)
