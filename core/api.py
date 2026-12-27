@@ -951,12 +951,13 @@ def provider_register(request):
         return JsonResponse(
             {"error": "choose what work you do (electrician, carpenter, ...)"},
             status=400)
-    email = _norm_email(data.get("email"))
-    from django.core.validators import validate_email
-    try:
-        validate_email(email)
-    except ValidationError:
-        return JsonResponse({"error": "enter a valid email"}, status=400)
+    email = _norm_email(data.get("email"))  # optional: phone OTP only
+    if email:
+        from django.core.validators import validate_email
+        try:
+            validate_email(email)
+        except ValidationError:
+            return JsonResponse({"error": "enter a valid email"}, status=400)
     dup = _duplicate_worker_error(phone, email)
     if dup:
         return dup
@@ -969,11 +970,6 @@ def provider_register(request):
             "phone", phone, data.get("phone_verification_token")):
         return JsonResponse(
             {"error": "Verify your mobile number with OTP first."},
-            status=400)
-    if not _check_contact_token(
-            "email", email, data.get("email_verification_token")):
-        return JsonResponse(
-            {"error": "Verify your email with the OTP code first."},
             status=400)
     try:
         experience_years = max(0, min(60, int(data.get("experience_years") or 0)))
@@ -1000,7 +996,11 @@ def provider_register(request):
                 username=username, password=password, email=email)
             profile = ProviderProfile.objects.create(
         user=user, display_name=name, phone=phone,
-        email=email, email_verified=True, email_verified_at=_now,
+        email=email or None,
+        email_verified=bool(email and _check_contact_token(
+            "email", email, data.get("email_verification_token"))),
+        email_verified_at=_now if email and _check_contact_token(
+            "email", email, data.get("email_verification_token")) else None,
         phone_verified=True, phone_verified_at=_now,
         business_name=str(data.get("business_name", ""))[:120],
         experience_years=experience_years,
@@ -1231,14 +1231,13 @@ def digilocker_complete(request):
     else:
         dup=_duplicate_worker_error(phone,email)
         if dup: return dup
-        from django.core.validators import validate_email as _ve
-        try: _ve(email)
-        except ValidationError:
-            return JsonResponse({"error":"enter a valid email","need_form":True},status=400)
+        if email:  # optional: phone OTP only, no email verification
+            from django.core.validators import validate_email as _ve
+            try: _ve(email)
+            except ValidationError:
+                return JsonResponse({"error":"enter a valid email","need_form":True},status=400)
         if not _check_contact_token("phone",phone,data.get("phone_verification_token")):
             return JsonResponse({"error":"Verify your mobile number with OTP first.","need_form":True},status=400)
-        if not _check_contact_token("email",email,data.get("email_verification_token")):
-            return JsonResponse({"error":"Verify your email with the OTP code first.","need_form":True},status=400)
         username="pro_"+phone
         user=User.objects.filter(username=username).first()
         if user is not None and hasattr(user,"provider_profile"):
@@ -1252,7 +1251,9 @@ def digilocker_complete(request):
                     user=User.objects.create_user(username=username,
                         password=secrets.token_urlsafe(24),email=email)
                 profile=ProviderProfile.objects.create(user=user,display_name=name,phone=phone,
-                    email=email,email_verified=True,email_verified_at=now,
+                    email=email or None,
+                    email_verified=bool(email and _check_contact_token("email",email,data.get("email_verification_token"))),
+                    email_verified_at=now if email and _check_contact_token("email",email,data.get("email_verification_token")) else None,
                     phone_verified=True,phone_verified_at=now,
                     experience_years=max(0,min(60,int(data.get("experience_years") or 0))),
                     address=str(data.get("address",""))[:255],date_of_birth=dob,
@@ -1269,9 +1270,10 @@ def digilocker_complete(request):
     # verification when valid tokens are supplied.
     if _check_contact_token("phone",phone,data.get("phone_verification_token")):
         profile.phone_verified=True; profile.phone_verified_at=now
-    if email and _check_contact_token("email",email,data.get("email_verification_token")):
-        if not profile.email: profile.email=email
-        profile.email_verified=True; profile.email_verified_at=now
+    if email and not profile.email:
+        profile.email=email
+        if _check_contact_token("email",email,data.get("email_verification_token")):
+            profile.email_verified=True; profile.email_verified_at=now
         if not profile.user.email:
             profile.user.email=email; profile.user.save(update_fields=["email"])
     # Update KYC fields only; never auto-approve, never unapprove approved.

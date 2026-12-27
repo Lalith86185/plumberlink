@@ -157,3 +157,60 @@ with patch("urllib.request.urlopen", return_value=_Resp()):
     ok, err = api._msg91_verify_token("tok", "", email="other@example.com")
     assert not ok and err.status_code == 401
 print("PASS contact verification + duplicate blocks + MSG91 email")
+
+# 11. Phone-only: register with NO email and NO email token -> 201
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {"display_name": "Worker Four", "username": "pro_9876501238",
+     "password": "OtpOnly_x9K2mQ7z", "phone": "9876501238",
+     "work": ["electrician"], "aadhaar_last4": "1234",
+     "digilocker_consent": "true",
+     "phone_verification_token": api._make_contact_token(
+         "phone", "9876501238")}), content_type=J)
+assert r.status_code == 201, r.content
+p4 = ProviderProfile.objects.get(phone="9876501238")
+assert p4.phone_verified and not p4.email and not p4.email_verified
+# second no-email worker also ok (NULL email, no unique clash)
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {"display_name": "Worker Five", "username": "pro_9876501239",
+     "password": "OtpOnly_x9K2mQ7z", "phone": "9876501239",
+     "work": ["electrician"], "aadhaar_last4": "1234",
+     "digilocker_consent": "true",
+     "phone_verification_token": api._make_contact_token(
+         "phone", "9876501239")}), content_type=J)
+assert r.status_code == 201, r.content
+# email given but unverified -> ok, stored unverified; dup email still 409
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {"display_name": "Worker Six", "username": "pro_9876501240",
+     "password": "OtpOnly_x9K2mQ7z", "phone": "9876501240",
+     "email": "w6@example.com",
+     "work": ["electrician"], "aadhaar_last4": "1234",
+     "digilocker_consent": "true",
+     "phone_verification_token": api._make_contact_token(
+         "phone", "9876501240")}), content_type=J)
+assert r.status_code == 201, r.content
+p6 = ProviderProfile.objects.get(phone="9876501240")
+assert p6.email == "w6@example.com" and not p6.email_verified
+r = c.post("/api/v1/provider/register/", data=json.dumps(
+    {"display_name": "Worker Seven", "username": "pro_9876501241",
+     "password": "OtpOnly_x9K2mQ7z", "phone": "9876501241",
+     "email": "w6@example.com",
+     "work": ["electrician"], "aadhaar_last4": "1234",
+     "digilocker_consent": "true",
+     "phone_verification_token": api._make_contact_token(
+         "phone", "9876501241")}), content_type=J)
+assert r.status_code == 409, r.content
+
+# 12. DigiLocker complete phone-only: no email, no email token -> 201
+payload2 = {"session_id": "sessD", "phone": "9876501242",
+            "display_name": "Worker Eight", "work": ["electrician"],
+            "phone_verification_token": api._make_contact_token(
+                "phone", "9876501242")}
+with patch.object(api, "_sandbox_token",
+                  return_value=("key_live_x", "tok", None)), \
+     patch.object(api, "_sandbox_get", side_effect=fake_get):
+    r = c.post("/api/v1/provider/digilocker/complete/",
+               data=json.dumps(payload2), content_type=J)
+    assert r.status_code == 201, r.content
+p8 = ProviderProfile.objects.get(phone="9876501242")
+assert p8.phone_verified and not p8.email and p8.aadhaar_verified
+print("PHONE-ONLY TESTS PASS")
