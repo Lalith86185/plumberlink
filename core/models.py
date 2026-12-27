@@ -309,6 +309,10 @@ class Booking(models.Model):
     # 4-digit start code shown only to the customer when the worker taps
     # "Reached location"; worker enters it to start the service.
     start_code = models.CharField(max_length=4, blank=True, default="")
+    # Porter-style assignment: nearest worker offered first; reject or
+    # 60s timeout passes to next nearest. tried ids never re-offered.
+    offered_at = models.DateTimeField(null=True, blank=True)
+    tried_provider_ids = models.JSONField(default=list, blank=True)
     # Price shown on the problem card the customer tapped (e.g. Bathroom
     # fitting ₹479). Authoritative service charge for this booking.
     quoted_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)

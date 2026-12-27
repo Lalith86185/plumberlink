@@ -390,6 +390,65 @@ def provider_detail(request, pk):
     return JsonResponse(_provider_json(p))
 
 
+OFFER_TIMEOUT_SECONDS = 60
+
+def _nearest_candidates(lat, lng, service=None, category_slug="", exclude_ids=()):
+    """Online + live-GPS workers sorted nearest first (Porter style)."""
+    qs = ProviderProfile.objects.filter(
+        is_approved=True, is_available=True, is_suspended=False,
+        **_live_location_q()).exclude(pk__in=list(exclude_ids))
+    if service is not None:
+        qs = qs.filter(offered_services__service=service)
+    elif category_slug:
+        qs = qs.filter(offered_services__service__category__slug=category_slug)
+    busy = set(Booking.objects.filter(
+        status__in=("accepted", "on_the_way", "reached", "in_progress")
+    ).values_list("provider_id", flat=True))
+    cands = [w for w in qs.distinct() if w.id not in busy]
+    if lat is not None and lng is not None:
+        cands.sort(key=lambda w: _distance_km(lat, lng, w.latitude, w.longitude))
+    return cands
+
+def _reassign_booking(booking, reason):
+    """Pass a requested booking to next nearest worker. Returns True if reassigned."""
+    from django.utils import timezone
+    tried = list(booking.tried_provider_ids or [])
+    if booking.provider_id not in tried:
+        tried.append(booking.provider_id)
+    cat = booking.service.category.slug if booking.service else ""
+    cands = _nearest_candidates(booking.latitude, booking.longitude,
+                                 service=booking.service, category_slug=cat,
+                                 exclude_ids=tried)
+    if not cands:
+        booking.tried_provider_ids = tried
+        booking.status = "rejected"
+        booking.save(update_fields=["tried_provider_ids", "status", "updated_at"])
+        _notify("customer", "No professional available near you right now",
+                booking.ref_code, phone=booking.customer_phone,
+                booking_ref=booking.ref_code)
+        return False
+    nxt = cands[0]
+    booking.provider = nxt
+    booking.tried_provider_ids = tried + [nxt.id]
+    booking.offered_at = timezone.now()
+    booking.status = "requested"
+    booking.save(update_fields=["provider", "tried_provider_ids",
+                                "offered_at", "status", "updated_at"])
+    _notify("worker", "New job request near you",
+            f"{booking.service.name if booking.service else 'Service'} - {booking.ref_code}",
+            provider=nxt, booking_ref=booking.ref_code)
+    return True
+
+def _expire_stale_offers():
+    """Lazy timeout: requested >60s with no accept -> next nearest."""
+    from datetime import timedelta
+    from django.utils import timezone
+    cutoff = timezone.now() - timedelta(seconds=OFFER_TIMEOUT_SECONDS)
+    stale = Booking.objects.filter(status="requested", offered_at__lt=cutoff)[:20]
+    for b in stale:
+        _reassign_booking(b, "timeout")
+
+
 @csrf_exempt  # guest booking from apps; rate-limited + idempotent below
 @require_POST
 def booking_create(request):
@@ -461,6 +520,16 @@ def booking_create(request):
             return JsonResponse(
                 {"error": "this professional does not offer that service"}, status=400)
 
+    # Porter style: nearest online worker to customer current location
+    # gets the order first, regardless of card tapped.
+    if latitude is not None and longitude is not None:
+        cands = _nearest_candidates(latitude, longitude, service=service,
+            category_slug=str(data.get("category_slug", "")).strip())
+        if cands:
+            provider = cands[0]
+            if service is None and data.get("service_slug"):
+                service = Service.objects.filter(slug=data["service_slug"],
+                    active=True, providers=provider).first()
     locality = None
     if data.get("locality_slug"):
         locality = Locality.objects.filter(slug=data["locality_slug"], active=True).first()
@@ -478,6 +547,8 @@ def booking_create(request):
             quoted_amount=(PROBLEM_PRICES.get(str(data.get("problem", "")).strip())
                            or PROBLEM_PRICES.get(str(data.get("notes", "")).strip().split(" — ")[0])),
             customer=request.user if request.user.is_authenticated else None,
+            offered_at=__import__("django.utils.timezone", fromlist=["now"]).now(),
+            tried_provider_ids=[provider.id],
         )
     except Exception:
         # Unique idempotency_key race: the first request won, return it.
@@ -497,6 +568,7 @@ def booking_create(request):
 def booking_track(request, ref):
     """Customer tracking: ref code alone is not enough — phone must match."""
     phone = re.sub(r"\D", "", request.GET.get("phone", ""))
+    _expire_stale_offers()
     booking = (Booking.objects.select_related("provider", "service", "locality")
                .filter(ref_code=ref).first())
     if booking is None or not phone or \
@@ -1038,6 +1110,7 @@ def provider_bookings(request):
     profile, err = _require_provider(request)
     if err:
         return err
+    _expire_stale_offers()
     qs = (Booking.objects.filter(provider=profile)
           .select_related("provider", "service", "locality")
           .order_by("-created_at"))
@@ -1092,6 +1165,10 @@ def provider_booking_status(request, ref):
             return JsonResponse(
                 {"error": "Wrong 4-digit code. Ask the customer for the code shown in their app."},
                 status=403)
+    if new_status == "rejected" and booking.status == "requested":
+        reassigned = _reassign_booking(booking, "rejected")
+        return JsonResponse({**_booking_json(booking),
+                             "reassigned_to_next_nearest": reassigned})
     booking.status = new_status
     update_fields = ["status", "updated_at"]
     if new_status == "reached":
