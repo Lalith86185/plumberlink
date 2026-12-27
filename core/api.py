@@ -267,6 +267,8 @@ def health(request):
     data = {"status": "ok", "service": "nammawork-api", "version": "v1",
             "features": {"upi_manual": enabled("upi_manual")}}
     if request.GET.get("deep") == "1":
+        from django.conf import settings as dj_settings
+        from django.core.cache import cache
         from django.db import connection
         try:
             with connection.cursor() as cur:
@@ -275,6 +277,21 @@ def health(request):
         except Exception:
             return JsonResponse({**data, "status": "degraded",
                                  "database": "error"}, status=503)
+        # Cache + queue mode: reported, not fatal (LocMem/sync is a
+        # valid free-tier state; Redis down should alert, not 503 us
+        # into a restart loop).
+        try:
+            cache.set("health:ping", "1", timeout=10)
+            data["cache"] = "ok" if cache.get("health:ping") == "1" \
+                else "error"
+        except Exception:
+            data["cache"] = "error"
+        data["cache_backend"] = dj_settings.CACHES["default"]["BACKEND"] \
+            .rsplit(".", 1)[-1]
+        data["queue"] = "celery" if not getattr(
+            dj_settings, "CELERY_TASK_ALWAYS_EAGER", True) else "sync"
+        data["error_tracking"] = "sentry" if getattr(
+            dj_settings, "SENTRY_DSN", "") else "logs-only"
     return JsonResponse(data)
 
 
