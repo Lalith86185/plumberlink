@@ -5,6 +5,10 @@ nammawork.liveblog365.com; it calls this API cross-origin. Only our own
 frontend origins are allowed, with credentials for pro login sessions.
 """
 ALLOWED_ORIGINS = {
+    "https://fast-fix.in",
+    "https://www.fast-fix.in",
+    "https://pro.fast-fix.in",
+    "https://admin.fast-fix.in",
     "https://nammawork.liveblog365.com",
     "https://nammaworkpro.liveblog365.com",
     "https://nammaworkadmin.liveblog365.com",
