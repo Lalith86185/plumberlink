@@ -586,30 +586,73 @@ def provider_register(request):
 
 @csrf_exempt
 @require_POST
+def _sandbox_base(key):
+    return "https://test-api.sandbox.co.in" if key.startswith("key_test") else "https://api.sandbox.co.in"
+
+
+def _sandbox_token():
+    import os, urllib.request
+    key=os.environ.get("SANDBOX_API_KEY","").strip(); secret=os.environ.get("SANDBOX_API_SECRET","").strip()
+    if not key or not secret:
+        return None,None,"Sandbox KYC keys not set in Render environment."
+    req=urllib.request.Request(_sandbox_base(key)+"/authenticate", data=b"{}", method="POST",
+        headers={"x-api-key":key,"x-api-secret":secret,"x-api-version":"1.0.0","Content-Type":"application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d=json.loads(r.read().decode())
+        token=(d.get("data") or {}).get("access_token")
+        return (key,token,None) if token else (None,None,"Sandbox authentication failed.")
+    except Exception as e:
+        return None,None,f"Sandbox authentication failed: {e}"
+
+
+@csrf_exempt
+@require_POST
 def digilocker_start(request):
-    """Start DigiLocker Aadhaar verification for a logged-in professional.
-
-    Requires DigiLocker partner credentials (DIGILOCKER_CLIENT_ID/SECRET)
-    from DigiLocker/Setu. Until configured this returns a clear 501 —
-    verification is never faked.
-    """
-    import os
-
-    profile, err = _require_provider(request)
+    """Start Sandbox DigiLocker session for worker KYC (before account creation)."""
+    import urllib.request
+    key,token,err=_sandbox_token()
     if err:
-        return err
-    if profile.aadhaar_verified:
-        return JsonResponse({"status": "already_verified"})
-    if not os.environ.get("DIGILOCKER_CLIENT_ID"):
-        return JsonResponse({
-            "error": "DigiLocker verification is not connected yet. "
-                     "Admin will verify your Aadhaar manually for now.",
-            "aadhaar_last4": profile.aadhaar_last4,
-            "status": "pending_manual_verification",
-        }, status=501)
-    return JsonResponse(
-        {"error": "DigiLocker redirect flow to be wired with partner credentials"},
-        status=501)
+        return JsonResponse({"error":err,"status":"kyc_not_connected"}, status=501)
+    body={"@entity":"in.co.sandbox.kyc.digilocker.session.request","flow":"signin",
+          "redirect_url":"https://pro.fast-fix.in/?kyc=done","doc_types":["aadhaar","pan"],
+          "purpose":"Know Your Customer","requestor_name":"FastFix"}
+    req=urllib.request.Request(_sandbox_base(key)+"/kyc/digilocker/sessions/init",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"x-api-key":key,"authorization":token,"x-api-version":"1.0.0","Content-Type":"application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d=json.loads(r.read().decode())
+    except Exception as e:
+        return JsonResponse({"error":f"DigiLocker session failed: {e}"}, status=502)
+    data=d.get("data") or {}
+    return JsonResponse({"status":"session_created","session_id":data.get("session_id") or data.get("id"),
+                         "authorization_url":data.get("authorization_url") or data.get("url")})
+
+
+@csrf_exempt
+@require_POST
+def digilocker_status(request):
+    """Check Sandbox DigiLocker session status. Never returns Aadhaar number."""
+    import urllib.request
+    try:
+        sid=str(json.loads(request.body or "{}").get("session_id","")).strip()
+    except Exception:
+        sid=""
+    if not sid:
+        return JsonResponse({"error":"session_id required"}, status=400)
+    key,token,err=_sandbox_token()
+    if err:
+        return JsonResponse({"error":err}, status=501)
+    req=urllib.request.Request(_sandbox_base(key)+f"/kyc/digilocker/sessions/{sid}/status",
+        headers={"x-api-key":key,"authorization":token,"x-api-version":"1.0.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d=json.loads(r.read().decode())
+    except Exception as e:
+        return JsonResponse({"error":f"DigiLocker status failed: {e}"}, status=502)
+    data=d.get("data") or {}
+    return JsonResponse({"status":data.get("status") or d.get("status") or "unknown","session_id":sid})
 
 
 @csrf_exempt  # app login; rate-limited below

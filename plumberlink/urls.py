@@ -107,6 +107,7 @@ urlpatterns = [
     path("api/v1/provider/bookings/<str:ref>/confirm-payment/", api.provider_confirm_payment, name="api_provider_confirm_payment"),
     path("api/v1/provider/register/", api.provider_register, name="api_provider_register"),
     path("api/v1/provider/digilocker/start/", api.digilocker_start, name="api_digilocker_start"),
+    path("api/v1/provider/digilocker/status/", api.digilocker_status, name="api_digilocker_status"),
     path("api/v1/provider/login/", api.provider_login, name="api_provider_login"),
     path("api/v1/provider/logout/", api.provider_logout, name="api_provider_logout"),
     path("api/v1/provider/me/", api.provider_me, name="api_provider_me"),
