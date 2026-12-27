@@ -584,8 +584,6 @@ def provider_register(request):
     }, status=201)
 
 
-@csrf_exempt
-@require_POST
 def _sandbox_base(key):
     return "https://test-api.sandbox.co.in" if key.startswith("key_test") else "https://api.sandbox.co.in"
 
