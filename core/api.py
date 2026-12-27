@@ -735,6 +735,144 @@ def digilocker_status(request):
     return JsonResponse({"status":data.get("status") or d.get("status") or "unknown","session_id":sid})
 
 
+
+def _sandbox_get(key, token, path):
+    import urllib.request
+    req=urllib.request.Request(_sandbox_base(key)+path,
+        headers={"x-api-key":key,"authorization":token,"x-api-version":"1.0.0"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode() or "{}")
+
+def _extract_kyc(obj, out=None):
+    """Recursively extract only name/dob/masked ids from Sandbox payload.
+    Full Aadhaar/PAN are reduced to last-4 immediately, never stored."""
+    if out is None: out={}
+    if isinstance(obj, dict):
+        for k,v in obj.items():
+            lk=str(k).lower()
+            if isinstance(v,(dict,list)):
+                _extract_kyc(v,out)
+            elif isinstance(v,str) and v.strip():
+                val=v.strip()
+                if lk in ("name","full_name","holder_name","aadhaar_name","pan_name") and "name" not in out:
+                    out["name"]=val[:120]
+                elif lk in ("dob","date_of_birth","birth_date") and "dob" not in out:
+                    out["dob"]=val[:10]
+                elif any(x in lk for x in ("aadhaar","uid")) and "aadhaar_last4" not in out:
+                    d=re.sub(r"\D","",val)
+                    if len(d)>=4: out["aadhaar_last4"]=d[-4:]
+                elif "pan" in lk and "pan_last4" not in out:
+                    m=re.search(r"[A-Za-z]{5}[0-9]{4}[A-Za-z]",val)
+                    if m: out["pan_last4"]=m.group(0)[-4:].upper()
+                    elif re.fullmatch(r"[A-Za-z0-9]{4}",val): out["pan_last4"]=val.upper()
+                elif lk in ("xml","document_xml","data_xml","content"):
+                    _extract_kyc(val,out)
+    elif isinstance(obj,list):
+        for v in obj: _extract_kyc(v,out)
+    elif isinstance(obj,str):
+        # DigiLocker XML attributes e.g. name=".." dob=".." uid=".."
+        for attr,key in (("name","name"),("dob","dob")):
+            m=re.search(attr+r'\s*=\s*"([^"]+)"',obj,re.I)
+            if m and key not in out: out[key]=m.group(1)[:120]
+        m=re.search(r'(?:uid|aadhaar[^"=]*)\s*=\s*"([0-9\s-]{4,})"',obj,re.I)
+        if m and "aadhaar_last4" not in out:
+            d=re.sub(r"\D","",m.group(1))
+            if len(d)>=4: out["aadhaar_last4"]=d[-4:]
+        m=re.search(r"[A-Za-z]{5}[0-9]{4}[A-Za-z]",obj)
+        if m and "pan_last4" not in out: out["pan_last4"]=m.group(0)[-4:].upper()
+    return out
+
+@csrf_exempt
+@require_POST
+def digilocker_complete(request):
+    """After DigiLocker consent: fetch docs server-side, create/update
+    pending worker visible in admin. Stores masked last-4 only."""
+    import secrets
+    from datetime import date as _date
+    from django.contrib.auth.models import User
+    from django.utils import timezone
+    try: data=json.loads(request.body or "{}")
+    except Exception: return JsonResponse({"error":"invalid JSON"},status=400)
+    sid=str(data.get("session_id","")).strip()
+    phone=re.sub(r"\D","",str(data.get("phone","")))[-10:]
+    name=str(data.get("display_name","")).strip()[:120]
+    work=data.get("work") or []
+    if isinstance(work,str): work=[w for w in work.split(",") if w]
+    if not sid: return JsonResponse({"error":"session_id required"},status=400)
+    if not re.fullmatch(r"[6-9]\d{9}",phone):
+        return JsonResponse({"error":"enter a valid 10-digit mobile number"},status=400)
+    limited=rate_limited(request,"digilocker_complete",10,3600,identifier=phone)
+    if limited: return limited
+    key,token,err=_sandbox_token()
+    if err: return JsonResponse({"error":err},status=501)
+    try:
+        st=_sandbox_get(key,token,f"/kyc/digilocker/sessions/{sid}/status")
+    except Exception as e:
+        return JsonResponse({"error":f"DigiLocker status failed: {e}"},status=502)
+    status=str((st.get("data") or {}).get("status") or st.get("status") or "").lower()
+    if not any(x in status for x in ("success","succeed","complete","verified")):
+        return JsonResponse({"error":"DigiLocker not completed yet","status":status or "pending"},status=409)
+    kyc={}
+    fetched=[]
+    for path,label in ((f"/kyc/digilocker/sessions/{sid}/documents/aadhaar","aadhaar"),
+                       (f"/kyc/digilocker/sessions/{sid}/documents/pan","pan"),
+                       (f"/kyc/digilocker/sessions/{sid}/user/profile","profile")):
+        try:
+            payload=_sandbox_get(key,token,path)
+            _extract_kyc(payload,kyc); fetched.append(label)
+        except Exception:
+            pass
+    if not name: name=kyc.get("name","")
+    if not name:
+        return JsonResponse({"error":"enter your full name","need_form":True},status=400)
+    categories=list(ServiceCategory.objects.filter(slug__in=work,active=True))
+    if not categories:
+        return JsonResponse({"error":"choose what work you do","need_form":True},status=400)
+    dob=None
+    raw_dob=str(data.get("date_of_birth") or kyc.get("dob") or "")[:10]
+    for fmt in ("%Y-%m-%d","%d/%m/%Y","%d-%m-%Y"):
+        try:
+            from datetime import datetime
+            dob=datetime.strptime(raw_dob,fmt).date(); break
+        except Exception: pass
+    now=timezone.now()
+    profile=ProviderProfile.objects.filter(phone=phone).select_related("user").first()
+    if profile is None:
+        username="pro_"+phone
+        user=User.objects.filter(username=username).first()
+        if user is None:
+            user=User.objects.create_user(username=username,
+                password=secrets.token_urlsafe(24),
+                email=str(data.get("email","")).strip()[:254])
+        profile=ProviderProfile.objects.create(user=user,display_name=name,phone=phone,
+            experience_years=max(0,min(60,int(data.get("experience_years") or 0))),
+            address=str(data.get("address",""))[:255],date_of_birth=dob,
+            is_approved=False)
+        for svc in Service.objects.filter(category__in=categories,active=True):
+            profile.offered_services.create(service=svc)
+    # Update KYC fields only; never auto-approve, never unapprove approved.
+    profile.display_name=name or profile.display_name
+    if kyc.get("aadhaar_last4"): profile.aadhaar_last4=kyc["aadhaar_last4"]
+    elif data.get("aadhaar_last4"):
+        profile.aadhaar_last4=re.sub(r"\D","",str(data["aadhaar_last4"]))[-4:]
+    if "aadhaar" in fetched or kyc.get("aadhaar_last4"):
+        profile.aadhaar_verified=True
+        profile.aadhaar_verification_method="digilocker"
+        profile.aadhaar_verified_at=now
+    if kyc.get("pan_last4"): profile.pan_last4=kyc["pan_last4"]
+    if "pan" in fetched or kyc.get("pan_last4"):
+        profile.pan_verified=True; profile.pan_verified_at=now
+        profile.pan_reference=sid[:120]
+    profile.digilocker_reference=sid[:120]
+    if dob and not profile.date_of_birth: profile.date_of_birth=dob
+    profile.save()
+    return JsonResponse({"status":"registered","pending_approval":not profile.is_approved,
+        "aadhaar_verified":profile.aadhaar_verified,
+        "aadhaar_last4":profile.aadhaar_last4,
+        "pan_verified":profile.pan_verified,"pan_last4":profile.pan_last4,
+        "message":"Successfully registered. Admin will approve your account. Then login with mobile OTP."},status=201)
+
+
 @csrf_exempt  # app login; rate-limited below
 @require_POST
 def provider_login(request):
