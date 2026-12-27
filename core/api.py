@@ -169,6 +169,7 @@ def _provider_json(p):
         "live_lat": round(p.latitude, 2) if p.latitude is not None else None,
         "live_lng": round(p.longitude, 2) if p.longitude is not None else None,
         "location_live": _location_is_live(p),
+        "is_busy": Booking.objects.filter(provider=p, status__in=("accepted","on_the_way","reached","in_progress")).exists(),
         "distance_km": getattr(p, "_distance_km", None),
         "categories": _category_slugs(p),
         "areas": [a.slug for a in p.areas.all()],
@@ -244,6 +245,7 @@ def _booking_json(b, include_start_code=False):
         "worker_longitude": b.provider.longitude if b.status in ("requested","accepted","on_the_way","reached","in_progress") else None,
         # Start code goes ONLY to the customer, never to the worker app.
         "start_code": (b.start_code if include_start_code and b.status == "reached" else None),
+        "worker_busy": b.status in ("accepted","on_the_way","reached","in_progress"),
         "worker_location_updated_at": b.provider.location_updated_at.isoformat() if b.provider.location_updated_at else None,
         "maps_url": (f"https://www.google.com/maps/dir/?api=1&destination={b.latitude},{b.longitude}"
                      if b.latitude is not None and b.longitude is not None else None),
@@ -757,6 +759,8 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": "Your account is suspended. Contact NammaWork support."},
             status=403)
+    if new_status == "accepted" and Booking.objects.filter(provider=profile, status__in=("accepted","on_the_way","reached","in_progress")).exclude(pk=booking.pk).exists():
+        return JsonResponse({"error": "Complete your current job first. You cannot accept another order till it is completed."}, status=403)
     if new_status == "accepted" and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
         return JsonResponse(
             {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
