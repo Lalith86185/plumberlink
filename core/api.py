@@ -1467,9 +1467,9 @@ def provider_booking_status(request, ref):
         return JsonResponse(
             {"error": f"cannot move from {booking.status} to {new_status or '(empty)'}"},
             status=400)
-    if new_status == "completed" and booking.payment_status != "paid":
+    if new_status == "completed" and booking.payment_status != "paid" and str(data.get("payment_method", "")).strip() != "cash":
         return JsonResponse(
-            {"error": "Pay Online only: customer must pay via Cashfree first. Job completes after payment."},
+            {"error": "Choose payment: Pay Online via Cashfree, or Cash Collected."},
             status=403)
     if new_status == "accepted" and profile.is_suspended:
         return JsonResponse(
@@ -1509,7 +1509,7 @@ def provider_booking_status(request, ref):
     if new_status in _labels:
         _notify("customer", _labels[new_status], booking.ref_code, phone=booking.customer_phone, booking_ref=booking.ref_code)
     if new_status == "completed":
-        method = "online"  # cash removed: Pay Online (Cashfree) only
+        method = "cash" if str(data.get("payment_method", "")).strip() == "cash" else "online"
         if data.get("final_amount"):
             from decimal import Decimal, InvalidOperation
             try:
@@ -1967,7 +1967,10 @@ def _wallet_balance(profile):
 
 
 def _settle_booking_payment(booking, method):
-    # Pay Online only: verified Cashfree payment already settled + completed.
+    if method == "cash":
+        from .payments import complete_cash
+        complete_cash(booking)  # cash in hand; 20% commission = wallet dues
+        return
     if booking.payment_status == "paid":
         return
     from .payments import create_online_payment
