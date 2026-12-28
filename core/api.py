@@ -242,6 +242,7 @@ def _service_json(s):
 
 
 def _booking_json(b, include_start_code=False):
+    _rev = getattr(b, "review", None)
     return {
         "ref_code": b.ref_code,
         "status": b.status,
@@ -272,6 +273,11 @@ def _booking_json(b, include_start_code=False):
         "commission_amount": str(b.commission_amount) if b.commission_amount else None,
         "worker_earning": str(b.worker_earning) if b.worker_earning else None,
         "created_at": b.created_at.isoformat(),
+        "review": ({"rating": _rev.rating, "comment": _rev.comment or "",
+                    "created_at": _rev.created_at.isoformat()}
+                   if _rev is not None else None),
+        "rating": _rev.rating if _rev is not None else None,
+        "reviewed": _rev is not None,
     }
 
 
@@ -2087,11 +2093,16 @@ def customer_rate_booking(request, ref):
         return JsonResponse({"error": "booking not found"}, status=404)
     if booking.status != "completed":
         return JsonResponse({"error": "rate after job completed"}, status=400)
-    Review.objects.update_or_create(
+    # Idempotent/once: existing review is returned unchanged.
+    review, created = Review.objects.get_or_create(
         booking=booking,
         defaults={"provider": booking.provider, "customer_name": booking.customer_name,
                   "rating": rating, "comment": str(data.get("comment", ""))[:500]})
-    return JsonResponse({"status": "rated", "rating": rating})
+    return JsonResponse({"status": "rated" if created else "already_reviewed",
+                         "rating": review.rating,
+                         "review": {"rating": review.rating,
+                                    "comment": review.comment or "",
+                                    "created_at": review.created_at.isoformat()}})
 
 
 def _notify(audience, title, body="", phone="", provider=None, booking_ref=""):
