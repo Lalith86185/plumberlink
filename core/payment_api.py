@@ -120,7 +120,7 @@ def provider_earnings_detail(request):
         t=Sum("amount"))["t"] or 0
     balance = wallet_balance(profile)
     split_txns = PaymentTransaction.objects.filter(
-        provider=profile, gateway="cashfree", status="paid")
+        provider=profile, gateway__in=("cashfree","razorpay"), status="paid")
     def split_total(status):
         return str(split_txns.filter(split_status=status).aggregate(
             t=Sum("worker_amount"))["t"] or 0)
@@ -784,3 +784,148 @@ def cashfree_payout_webhook(request):
     except Exception:
         pass  # poll/admin check will settle it
     return JsonResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- Razorpay
+def _razorpay_unconfigured():
+    return JsonResponse(
+        {"error": "Razorpay payment is not available yet. "
+                  "Please try again shortly.",
+         "razorpay_configured": False}, status=503)
+
+
+def _razorpay_order_response(booking):
+    from .razorpay import (RazorpayError, create_razorpay_order,
+                           razorpay_configured, razorpay_key_id, razorpay_mode)
+    if booking.payment_status == "paid":
+        return JsonResponse({"error": "This booking is already paid",
+                             "status": "paid"}, status=400)
+    if booking.status in ("cancelled", "rejected"):
+        return JsonResponse({"error": "This booking is not payable"}, status=400)
+    if not razorpay_configured():
+        return _razorpay_unconfigured()
+    try:
+        txn, order = create_razorpay_order(booking)
+    except RazorpayError as e:
+        if e.status == 503:
+            return _razorpay_unconfigured()
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({
+        "order_id": txn.order_id, "razorpay_order_id": txn.order_id,
+        "key_id": razorpay_key_id(), "amount": str(txn.amount),
+        "amount_paise": int(txn.amount * 100), "currency": "INR",
+        "worker_amount": str(txn.worker_amount),
+        "commission_amount": str(txn.commission_amount),
+        "mode": razorpay_mode(), "razorpay_configured": True,
+        "status": txn.status,
+        "customer_name": booking.customer_name or "",
+        "customer_phone": booking.customer_phone or ""})
+
+
+def _razorpay_verify_response(request, booking):
+    from .razorpay import RazorpayError, confirm_razorpay_paid, razorpay_configured
+    if not razorpay_configured():
+        return _razorpay_unconfigured()
+    data = _body(request)
+    order_id = str(data.get("razorpay_order_id") or data.get("order_id") or "").strip()
+    payment_id = str(data.get("razorpay_payment_id") or data.get("payment_id") or "").strip()
+    signature = str(data.get("razorpay_signature") or data.get("signature") or "").strip()
+    if not PaymentTransaction.objects.filter(
+            order_id=order_id, booking=booking, gateway="razorpay").exists():
+        return JsonResponse({"error": "payment order not found"}, status=404)
+    try:
+        txn, duplicate, state = confirm_razorpay_paid(
+            order_id, payment_id=payment_id or None,
+            signature=signature if signature else None)
+    except RazorpayError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    booking.refresh_from_db()
+    return JsonResponse({
+        "order_id": txn.order_id, "payment_id": txn.gateway_txn_id,
+        "status": state, "duplicate": duplicate,
+        "payment_status": booking.payment_status,
+        "booking_status": booking.status, "amount": str(txn.amount),
+        "worker_amount": str(txn.worker_amount) if txn.worker_amount is not None else None,
+        "commission_amount": str(txn.commission_amount) if txn.commission_amount is not None else None})
+
+
+@csrf_exempt
+@require_POST
+def customer_razorpay_order(request, ref):
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "razorpay_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    return _razorpay_order_response(booking)
+
+
+@csrf_exempt
+@require_POST
+def customer_razorpay_verify(request, ref):
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    return _razorpay_verify_response(request, booking)
+
+
+@csrf_exempt
+@require_POST
+def provider_razorpay_order(request, ref):
+    """Worker taps Pay Online (Razorpay): pro app opens Razorpay
+    Checkout (UPI QR shown there) for customer to scan/pay."""
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "razorpay_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    if booking.status not in ("in_progress", "completed"):
+        return JsonResponse(
+            {"error": "Payment is after work is completed."}, status=400)
+    return _razorpay_order_response(booking)
+
+
+@csrf_exempt
+@require_POST
+def provider_razorpay_verify(request, ref):
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    return _razorpay_verify_response(request, booking)
+
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    """Signed Razorpay webhook; paid confirmed via server fetch."""
+    from .razorpay import (RazorpayError, confirm_razorpay_paid,
+                           razorpay_configured, verify_webhook_signature)
+    if not razorpay_configured():
+        return JsonResponse({"error": "Razorpay is not configured"}, status=503)
+    raw = request.body or b""
+    if not verify_webhook_signature(
+            raw, request.headers.get("X-Razorpay-Signature", "")):
+        return JsonResponse({"error": "invalid signature"}, status=401)
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    if str(data.get("event", "")) not in (
+            "payment.captured", "payment.authorized", "order.paid"):
+        return JsonResponse({"ok": True, "ignored": True})
+    entity = ((data.get("payload") or {}).get("payment") or {}).get("entity") or {}
+    order_entity = ((data.get("payload") or {}).get("order") or {}).get("entity") or {}
+    order_id = str(entity.get("order_id") or order_entity.get("id") or "")
+    payment_id = str(entity.get("id") or "") or None
+    if not order_id:
+        return JsonResponse({"ok": True, "ignored": True})
+    try:
+        txn, duplicate, state = confirm_razorpay_paid(
+            order_id, payment_id=payment_id)
+    except RazorpayError as e:
+        if e.status == 404:
+            return JsonResponse({"ok": True, "ignored": True})
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({"ok": True, "status": state, "duplicate": duplicate})

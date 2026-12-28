@@ -289,7 +289,9 @@ def health(request):
     data = {"status": "ok", "service": "nammawork-api", "version": "v1",
             "features": {"upi_manual": enabled("upi_manual"),
                          "cashfree": __import__("core.cashfree", fromlist=["x"]).cashfree_configured(),
-                         "cashfree_env": __import__("core.cashfree", fromlist=["x"]).cashfree_env()}}
+                         "cashfree_env": __import__("core.cashfree", fromlist=["x"]).cashfree_env(),
+                         "razorpay": __import__("core.razorpay", fromlist=["x"]).razorpay_configured(),
+                         "razorpay_mode": __import__("core.razorpay", fromlist=["x"]).razorpay_mode()}}
     if request.GET.get("deep") == "1":
         from django.conf import settings as dj_settings
         from django.core.cache import cache
