@@ -500,6 +500,11 @@ def _booking_json(b):
         "final_amount": str(b.final_amount) if b.final_amount is not None else None,
         "payment_method": b.payment_method,
         "payment_status": b.payment_status,
+        "quoted_amount": str(b.quoted_amount) if b.quoted_amount is not None else None,
+        "cancel_reason": b.cancel_reason,
+        "cancelled_at": b.cancelled_at.isoformat() if b.cancelled_at else None,
+        "cancelled_by": b.cancelled_by,
+        "refund_due": b.payment_status == "refund_due",
         "commission_amount": str(b.commission_amount) if b.commission_amount is not None else None,
         "worker_earning": str(b.worker_earning) if b.worker_earning is not None else None,
         "created_at": b.created_at.isoformat(),
@@ -800,6 +805,10 @@ def admin_booking_action(request, ref):
         new_status = str(data.get("status", "")).strip()
         if new_status not in dict(Booking.STATUS_CHOICES):
             return JsonResponse({"error": "invalid status"}, status=400)
+        if new_status == Booking.STATUS_CANCELLED:
+            return JsonResponse(
+                {"error": "Use Cancel order button (reason + refund check)"},
+                status=400)
         old = booking.status
         booking.status = new_status
         booking.save(update_fields=["status", "updated_at"])
@@ -836,6 +845,89 @@ def admin_booking_action(request, ref):
             notify_worker(old_worker,
                           f"Booking {booking.ref_code} moved to another worker",
                           "", booking.ref_code)
+
+    elif action == "cancel":
+        # Customer care: worker calls, customer wants to cancel.
+        # Owner/support only (finance/verifier have no bookings perm anyway).
+        if role_of(user) not in ("owner", "support"):
+            return JsonResponse(
+                {"error": "Only owner/support can cancel an order"},
+                status=403)
+        reason = (str(data.get("reason", "")).strip()[:255]
+                  or "Customer requested cancellation via customer care")
+        from django.db import transaction as _tx
+        refund_due = False
+        with _tx.atomic():
+            booking = (Booking.objects.select_for_update()
+                       .select_related("provider", "service")
+                       .get(pk=booking.pk))
+            if booking.status == Booking.STATUS_CANCELLED:
+                pass  # idempotent: double tap / already cancelled
+            elif booking.status in (Booking.STATUS_COMPLETED,
+                                    Booking.STATUS_REJECTED):
+                return JsonResponse(
+                    {"error": f"Cannot cancel a {booking.status} booking"},
+                    status=400)
+            else:
+                old = booking.status
+                paid_txn = (booking.payment_transactions
+                            .filter(status="paid", purpose="online_job")
+                            .order_by("-created_at").first())
+                was_paid = booking.payment_status == "paid" or paid_txn
+                booking.status = Booking.STATUS_CANCELLED
+                booking.cancel_reason = reason
+                booking.cancelled_at = timezone.now()
+                booking.cancelled_by = user.username
+                booking.start_code = ""   # reached-code no longer valid
+                booking.offered_at = None  # frees worker job lock/offer
+                if was_paid:
+                    refund_due = True
+                    booking.payment_status = "refund_due"
+                    amount = (paid_txn.amount if paid_txn else
+                              (booking.final_amount or booking.quoted_amount
+                               or Decimal("0")))
+                    PaymentTransaction.objects.get_or_create(
+                        order_id=f"REFUND-{booking.ref_code}",
+                        defaults={
+                            "purpose": "refund", "booking": booking,
+                            "provider": booking.provider, "amount": amount,
+                            "status": "created",
+                            "gateway": paid_txn.gateway if paid_txn else "cash",
+                            "is_test": paid_txn.is_test if paid_txn else False,
+                            "note": f"Refund due - admin cancel: {reason}"[:200],
+                        })
+                booking.save()
+                # No dues/earning for a cancelled job: reverse net wallet
+                # entries tied to this booking exactly once.
+                if booking.provider_id:
+                    net = (WalletEntry.objects.filter(
+                        booking=booking).aggregate(t=Sum("amount"))["t"]
+                        or Decimal("0"))
+                    if net != 0 and not WalletEntry.objects.filter(
+                            booking=booking,
+                            entry_type="cancel_reversal").exists():
+                        WalletEntry.objects.create(
+                            provider=booking.provider, booking=booking,
+                            entry_type="cancel_reversal", amount=-net,
+                            note=f"Cancelled {booking.ref_code}: {reason}"[:200])
+                audit(user, "booking_cancel", "booking", booking.ref_code,
+                      f"{old} -> cancelled by {user.username}: {reason}"
+                      + ("; REFUND DUE" if refund_due else ""))
+                notify_customer(
+                    booking.customer_phone,
+                    f"❌ Booking {booking.ref_code} cancelled",
+                    reason + (" Refund will be processed." if refund_due else ""),
+                    booking.ref_code)
+                if booking.provider_id:
+                    notify_worker(
+                        booking.provider,
+                        f"❌ Job cancelled: {booking.ref_code}",
+                        "Customer cancelled via customer care. "
+                        "You are free for new jobs. No dues for this job.",
+                        booking.ref_code)
+        return JsonResponse({"ok": True, "booking": _booking_json(booking),
+                             "refund_due": refund_due
+                             or booking.payment_status == "refund_due"})
     else:
         return JsonResponse({"error": "unknown action"}, status=400)
     return JsonResponse({"ok": True, "booking": _booking_json(booking)})

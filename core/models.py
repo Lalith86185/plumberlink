@@ -344,7 +344,12 @@ class Booking(models.Model):
                                       choices=[("cash", "Cash"), ("online", "Online")])
     payment_status = models.CharField(max_length=12, default="unpaid",
                                       choices=[("unpaid", "Unpaid"), ("pending", "Pending"),
-                                               ("paid", "Paid")])
+                                               ("paid", "Paid"),
+                                               ("refund_due", "Refund due")])
+    # Admin/customer-care cancellation (worker calls care, customer cancels).
+    cancel_reason = models.CharField(max_length=255, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.CharField(max_length=120, blank=True)
     commission_percent = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True,
                                              help_text="Admin commission % saved on this booking")
     material_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0,
