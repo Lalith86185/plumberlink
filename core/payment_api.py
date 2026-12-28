@@ -14,6 +14,7 @@ from django.views.decorators.http import require_GET, require_POST
 from .admin_api import audit, require_perm
 from .api import _require_provider
 from .models import Booking, PaymentTransaction, PayoutRequest, WalletEntry
+from .cashfree_payouts import payouts_configured
 from .ratelimit import rate_limited
 from .payments import (MIN_PAYOUT, WALLET_DUE_LIMIT, commission_percent,
                        gateway_is_test, money, submit_utr, upi_configured,
@@ -159,6 +160,7 @@ def provider_earnings_detail(request):
                   "method": b.payment_method, "date": b.updated_at.date().isoformat()}
                  for b in done.order_by("-updated_at")[:50]],
         "payouts": [{"id": p.pk, "amount": str(p.amount), "status": p.status,
+                     "method": p.method, "cf_status": p.cf_status,
                      "utr": p.utr, "upi_id": p.upi_id,
                      "date": p.created_at.date().isoformat()}
                     for p in profile.payout_requests.all()[:50]],
@@ -200,8 +202,12 @@ def admin_finance(request):
             t=Sum("commission_amount"))["t"] or 0),
         "dues": [{"worker_id": d["provider_id"], "worker": d["provider__display_name"],
                   "due": str(-d["balance"])} for d in dues],
+        "cashfree_payouts": payouts_configured(),
         "payouts": [{"id": p.pk, "worker": p.provider.display_name,
+                     "phone": p.provider.phone,
                      "amount": str(p.amount), "status": p.status, "utr": p.utr,
+                     "method": p.method, "cf_status": p.cf_status,
+                     "date": p.created_at.isoformat(),
                      "upi_id": p.upi_id} for p in payouts],
         "refunds": [{"order_id": t.order_id, "amount": str(t.amount),
                      "status": t.status, "note": t.note,
@@ -266,6 +272,21 @@ def admin_payout_decide(request, pk):
         return request._finance_err
     data = _body(request)
     action = str(data.get("action", ""))
+    if action in ("pay_cashfree", "check_cashfree"):
+        from .cashfree import CashfreeError
+        from .cashfree_payouts import refresh_transfer, start_transfer
+        payout = PayoutRequest.objects.filter(pk=pk).first()
+        if payout is None or payout.status not in ("requested", "processing"):
+            return JsonResponse({"error": "payout not pending"}, status=400)
+        try:
+            payout = (start_transfer(payout) if action == "pay_cashfree"
+                      else refresh_transfer(payout))
+        except CashfreeError as e:
+            return JsonResponse({"error": str(e)}, status=e.status)
+        audit(user, f"payout_cashfree_{payout.status}", "payout", payout.pk,
+              f"{payout.provider.display_name} ₹{payout.amount} {payout.cf_status}")
+        return JsonResponse({"id": payout.pk, "status": payout.status,
+                             "cf_status": payout.cf_status, "utr": payout.utr})
     with transaction.atomic():
         payout = PayoutRequest.objects.select_for_update().filter(pk=pk).first()
         if payout is None or payout.status != "requested":
@@ -742,3 +763,24 @@ def provider_cashfree_vendor(request):
                     if profile.cashfree_vendor_status == "active" else
                     "Bank details saved. Direct bank settlement activates "
                     "after Cashfree Easy Split approval.")})
+
+
+@csrf_exempt
+@require_POST
+def cashfree_payout_webhook(request):
+    """Cashfree Payouts webhook: body is only a trigger — status is
+    fetched from Cashfree before anything is marked paid."""
+    data = _body(request)
+    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+    transfer_id = str(inner.get("transfer_id") or data.get("transfer_id") or "")
+    if not transfer_id:
+        return JsonResponse({"ok": True})
+    payout = PayoutRequest.objects.filter(transfer_id=transfer_id).first()
+    if payout is None or payout.status == "paid":
+        return JsonResponse({"ok": True})
+    try:
+        from .cashfree_payouts import refresh_transfer
+        refresh_transfer(payout)
+    except Exception:
+        pass  # poll/admin check will settle it
+    return JsonResponse({"ok": True})

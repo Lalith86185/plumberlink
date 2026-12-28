@@ -668,13 +668,19 @@ class PaymentTransaction(models.Model):
 class PayoutRequest(models.Model):
     """Worker withdrawal. Amount is held in wallet at request time so it
     cannot be withdrawn twice. Finance records UTR when paid."""
-    STATUS_CHOICES = [("requested", "Requested"), ("paid", "Paid"),
+    STATUS_CHOICES = [("requested", "Requested"),
+                      ("processing", "Processing"), ("paid", "Paid"),
                       ("rejected", "Rejected")]
     provider = models.ForeignKey(ProviderProfile, on_delete=models.CASCADE,
                                  related_name="payout_requests")
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     upi_id = models.CharField(max_length=80)
-    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="requested")
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="requested")
+    method = models.CharField(max_length=10, blank=True, default="manual")
+    beneficiary_id = models.CharField(max_length=50, blank=True)
+    transfer_id = models.CharField(max_length=40, blank=True)
+    cf_transfer_id = models.CharField(max_length=60, blank=True)
+    cf_status = models.CharField(max_length=40, blank=True)
     utr = models.CharField(max_length=40, blank=True)
     note = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
