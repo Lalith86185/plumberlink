@@ -163,7 +163,9 @@ def _apply_paid_txn(txn):
                               "updated_at"])
         WalletEntry.objects.get_or_create(
             booking=b, entry_type="online_earning",
-            defaults={"provider": b.provider, "amount": b.worker_earning,
+            defaults={"provider": b.provider,
+                      "amount": (txn.worker_amount if txn.worker_amount is not None
+                                 else b.worker_earning),
                       "note": f"Online earning for job {b.ref_code}"
                               + (" (TEST)" if txn.is_test else "")})
     elif txn.purpose == "pay_dues" and txn.provider_id:

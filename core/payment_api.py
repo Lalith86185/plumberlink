@@ -169,6 +169,9 @@ def admin_finance(request):
                       "booking": t.booking.ref_code if t.booking else None,
                       "worker": t.provider.display_name if t.provider else None,
                       "utr": t.utr, "verification_method": t.verification_method,
+                      "gateway": t.gateway,
+                      "worker_amount": str(t.worker_amount) if t.worker_amount is not None else None,
+                      "commission_amount": str(t.commission_amount) if t.commission_amount is not None else None,
                       "test": t.is_test, "date": t.created_at.isoformat()}
                      for t in txns],
         "commission_total": str(Booking.objects.filter(status="completed").aggregate(
@@ -423,3 +426,134 @@ def admin_verify_utr(request, order_id):
           f"UTR={txn.utr} amount={txn.amount}")
     return JsonResponse({"order_id": txn.order_id, "status": txn.status,
                          "utr": txn.utr, "duplicate": duplicate})
+
+
+# ---------------------------------------------------------------- Cashfree
+def _cashfree_booking(request, ref):
+    """Logged-in customer who owns the booking (account or phone match)."""
+    from .api import _require_customer
+    import re as _re
+    profile, err = _require_customer(request)
+    if err:
+        return None, err
+    booking = (Booking.objects.select_related("provider", "service")
+               .filter(ref_code=ref).first())
+    if booking is None:
+        return None, JsonResponse({"error": "booking not found"}, status=404)
+    owns = booking.customer_id == profile.user_id or (
+        _re.sub(r"\D", "", booking.customer_phone or "")[-10:]
+        == _re.sub(r"\D", "", profile.phone or "")[-10:])
+    if not owns:
+        return None, JsonResponse({"error": "booking not found"}, status=404)
+    return booking, None
+
+
+def _cashfree_unconfigured():
+    return JsonResponse(
+        {"error": "Online payment is not available yet. "
+                  "Pay by UPI QR and submit the UTR instead.",
+         "cashfree_configured": False, "fallback": "upi_qr"}, status=503)
+
+
+@csrf_exempt
+@require_POST
+def customer_cashfree_order(request, ref):
+    """Create Cashfree order for the booking amount; browser opens
+    Checkout JS with payment_session_id. Unconfigured -> 503 fallback."""
+    from .cashfree import (CashfreeError, cashfree_configured, cashfree_env,
+                           create_cashfree_order)
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "cashfree_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    if booking.payment_status == "paid":
+        return JsonResponse({"error": "This booking is already paid",
+                             "status": "paid"}, status=400)
+    if booking.status in ("cancelled", "rejected"):
+        return JsonResponse({"error": "This booking is not payable"}, status=400)
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    try:
+        txn, session_id = create_cashfree_order(booking)
+    except CashfreeError as e:
+        if e.status == 503:
+            return _cashfree_unconfigured()
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({
+        "order_id": txn.order_id, "payment_session_id": session_id,
+        "amount": str(txn.amount), "currency": "INR",
+        "worker_amount": str(txn.worker_amount),
+        "commission_amount": str(txn.commission_amount),
+        "mode": cashfree_env(), "cashfree_configured": True,
+        "status": txn.status})
+
+
+@csrf_exempt
+@require_POST
+def customer_cashfree_verify(request, ref):
+    """After Checkout, server fetches the order from Cashfree; paid only
+    on PAID + exact amount. Safe to call repeatedly (duplicate-safe)."""
+    from .cashfree import CashfreeError, cashfree_configured, confirm_cashfree_paid
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    order_id = str(_body(request).get("order_id", "")).strip()
+    txn = PaymentTransaction.objects.filter(
+        order_id=order_id, booking=booking, gateway="cashfree").first()
+    if txn is None:
+        return JsonResponse({"error": "payment order not found"}, status=404)
+    try:
+        txn, duplicate, state = confirm_cashfree_paid(order_id)
+    except CashfreeError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    booking.refresh_from_db()
+    return JsonResponse({
+        "order_id": txn.order_id, "status": state, "duplicate": duplicate,
+        "payment_status": booking.payment_status,
+        "amount": str(txn.amount),
+        "worker_amount": str(txn.worker_amount) if txn.worker_amount is not None else None,
+        "commission_amount": str(txn.commission_amount) if txn.commission_amount is not None else None})
+
+
+@csrf_exempt
+@require_POST
+def cashfree_webhook(request):
+    """Signed Cashfree webhook. Signature verified on the raw body, then
+    the order is fetched server-side; paid only on PAID + exact amount.
+    Repeat deliveries are duplicate-safe."""
+    from .cashfree import (CashfreeError, cashfree_configured,
+                           confirm_cashfree_paid, verify_webhook_signature)
+    if not cashfree_configured():
+        return JsonResponse({"error": "Cashfree is not configured"}, status=503)
+    raw = request.body or b""
+    if not verify_webhook_signature(
+            request.headers.get("x-webhook-timestamp", ""), raw,
+            request.headers.get("x-webhook-signature", "")):
+        return JsonResponse({"error": "invalid signature"}, status=401)
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    inner = data.get("data") or {}
+    order_id = str((inner.get("order") or {}).get("order_id", ""))
+    payment = inner.get("payment") or {}
+    if not order_id:
+        return JsonResponse({"ok": True, "ignored": True})
+    if str(data.get("type", "")) not in (
+            "PAYMENT_SUCCESS_WEBHOOK", "PAYMENT_FAILED_WEBHOOK",
+            "PAYMENT_USER_DROPPED_WEBHOOK", ""):
+        return JsonResponse({"ok": True, "ignored": True})
+    gw = payment.get("cf_payment_id")
+    try:
+        txn, duplicate, state = confirm_cashfree_paid(
+            order_id, gateway_txn_id=str(gw) if gw else None)
+    except CashfreeError as e:
+        # 404 = not our order, ack so Cashfree stops retrying.
+        if e.status == 404:
+            return JsonResponse({"ok": True, "ignored": True})
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({"ok": True, "status": state, "duplicate": duplicate})

@@ -623,6 +623,15 @@ class PaymentTransaction(models.Model):
                                            help_text="manual_utr or upi_gateway")
     gateway_txn_id = models.CharField(max_length=80, unique=True, null=True, blank=True)
     order_id = models.CharField(max_length=80, unique=True)
+    # Gateway that collected this payment: upi (QR+UTR) or cashfree.
+    gateway = models.CharField(max_length=20, default="upi")
+    payment_session_id = models.CharField(max_length=200, blank=True)
+    # Marketplace split recorded per transaction: worker 80% of service
+    # (+100% materials), FastFix 20% commission. Null on legacy rows.
+    worker_amount = models.DecimalField(max_digits=10, decimal_places=2,
+                                        null=True, blank=True)
+    commission_amount = models.DecimalField(max_digits=10, decimal_places=2,
+                                            null=True, blank=True)
     is_test = models.BooleanField(default=True)
     note = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
