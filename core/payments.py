@@ -158,9 +158,11 @@ def _apply_paid_txn(txn):
         settle_amounts(b)
         b.payment_method = "online"
         b.payment_status = "paid"
+        if b.status == "in_progress":
+            b.status = "completed"  # Pay Online only: verified payment completes job
         b.save(update_fields=["final_amount", "commission_percent", "commission_amount",
                               "worker_earning", "payment_method", "payment_status",
-                              "updated_at"])
+                              "status", "updated_at"])
         if getattr(txn, "split_status", "none") in ("pending", "settled"):
             return  # Easy Split: worker share goes direct to bank, no wallet credit
         WalletEntry.objects.get_or_create(

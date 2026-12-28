@@ -472,9 +472,9 @@ def _cashfree_booking(request, ref):
 
 def _cashfree_unconfigured():
     return JsonResponse(
-        {"error": "Online payment is not available yet. "
-                  "Pay by UPI QR and submit the UTR instead.",
-         "cashfree_configured": False, "fallback": "upi_qr"}, status=503)
+        {"error": "Cashfree payment is not available yet. "
+                  "Please try again shortly.",
+         "cashfree_configured": False}, status=503)
 
 
 @csrf_exempt
@@ -539,6 +539,78 @@ def customer_cashfree_verify(request, ref):
         "amount": str(txn.amount),
         "worker_amount": str(txn.worker_amount) if txn.worker_amount is not None else None,
         "commission_amount": str(txn.commission_amount) if txn.commission_amount is not None else None})
+
+
+def _provider_cashfree_booking(request, ref):
+    profile, err = _require_provider(request)
+    if err:
+        return None, None, err
+    booking = (Booking.objects.select_related("provider", "service")
+               .filter(ref_code=ref, provider=profile).first())
+    if booking is None:
+        return None, None, JsonResponse({"error": "booking not found"}, status=404)
+    return profile, booking, None
+
+
+@csrf_exempt
+@require_POST
+def provider_cashfree_order(request, ref):
+    """Worker taps Pay Online: create Cashfree order, pro app opens
+    Cashfree Checkout (UPI QR shown there) for customer to scan/pay."""
+    from .cashfree import (CashfreeError, cashfree_configured, cashfree_env,
+                           create_cashfree_order)
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "cashfree_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    if booking.payment_status == "paid":
+        return JsonResponse({"error": "This booking is already paid",
+                             "status": "paid"}, status=400)
+    if booking.status not in ("in_progress", "completed"):
+        return JsonResponse(
+            {"error": "Payment is after work is completed."}, status=400)
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    try:
+        txn, session_id = create_cashfree_order(booking)
+    except CashfreeError as e:
+        if e.status == 503:
+            return _cashfree_unconfigured()
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({
+        "order_id": txn.order_id, "payment_session_id": session_id,
+        "amount": str(txn.amount), "currency": "INR",
+        "mode": cashfree_env(), "cashfree_configured": True,
+        "status": txn.status})
+
+
+@csrf_exempt
+@require_POST
+def provider_cashfree_verify(request, ref):
+    """Verify Cashfree payment; paid auto-completes the job."""
+    from .cashfree import CashfreeError, cashfree_configured, confirm_cashfree_paid
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    order_id = str(_body(request).get("order_id", "")).strip()
+    txn = PaymentTransaction.objects.filter(
+        order_id=order_id, booking=booking, gateway="cashfree").first()
+    if txn is None:
+        return JsonResponse({"error": "payment order not found"}, status=404)
+    try:
+        txn, duplicate, state = confirm_cashfree_paid(order_id)
+    except CashfreeError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    booking.refresh_from_db()
+    return JsonResponse({
+        "order_id": txn.order_id, "status": state, "duplicate": duplicate,
+        "payment_status": booking.payment_status,
+        "booking_status": booking.status,
+        "amount": str(txn.amount)})
 
 
 @csrf_exempt
