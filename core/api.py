@@ -77,6 +77,7 @@ PROBLEM_PRICES = {
     "AC noise problem": 399,
     "AC installation": 1360,
     "AC gas refill": 2800,
+    "AC Test Service": 1,  # temporary ₹1 test card, remove after payment test
     "Full home cleaning": 2499,
     "Bathroom cleaning": 479,
     "Kitchen cleaning": 599,
