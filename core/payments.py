@@ -14,7 +14,7 @@ alone NEVER marks a payment paid and never completes a job.
 - Verified UPI: worker earning (80% + materials) credited to wallet.
 - Wallet + = NammaWork owes worker; - = worker owes commission.
   Due over the limit blocks accepting new jobs. Pay-dues via same UPI flow.
-- Payout: min Rs.100 to worker UPI, held at request, finance pays + UTR.
+- Payout: any amount (min Rs.0.01, e.g. Rs.0.60) to worker UPI, held at request, finance pays + UTR.
 - Ledger entries are never edited/deleted; corrections are new entries.
 - NammaWork UPI ID: NAMMAWORK_UPI_ID env or PlatformSettings.upi_id.
   Until the owner sets it, QR uses demo@invalid and is labelled TEST —
@@ -35,7 +35,7 @@ from django.views.decorators.http import require_GET, require_POST
 from .models import Booking, PaymentTransaction, PayoutRequest, PlatformSettings, WalletEntry
 
 WALLET_DUE_LIMIT = Decimal("100")
-MIN_PAYOUT = Decimal("100")
+MIN_PAYOUT = Decimal("0.01")
 def nammawork_upi_id():
     env = os.environ.get("NAMMAWORK_UPI_ID", "").strip()
     if env:

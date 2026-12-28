@@ -174,11 +174,17 @@ check("dues cleared by webhook", wallet_balance(worker) == Decimal("0.00"),
 # 5 payout hold + finance UTR + reject reversal
 WalletEntry.objects.create(provider=worker, entry_type="correction",
                            amount=Decimal("400"), note="test credit")
-r = c.post("/api/v1/provider/payout/", data=json.dumps({"amount": "50"}),
+r = c.post("/api/v1/provider/payout/", data=json.dumps({"amount": "0"}),
            content_type="application/json")
-check("payout below min rejected", r.status_code == 400)
+check("payout zero rejected", r.status_code == 400)
 r = c.post("/api/v1/provider/payout/",
-           data=json.dumps({"amount": "300", "upi_id": "worker@upi"}),
+           data=json.dumps({"amount": "0.60", "upi_id": "worker@upi"}),
+           content_type="application/json")
+check("payout Rs.0.60 allowed (no minimum)",
+      r.status_code == 200 and wallet_balance(worker) == Decimal("399.40"),
+      str(r.content))
+r = c.post("/api/v1/provider/payout/",
+           data=json.dumps({"amount": "299.40", "upi_id": "worker@upi"}),
            content_type="application/json")
 pid = r.json().get("id")
 check("payout requested + held (balance 100)",
