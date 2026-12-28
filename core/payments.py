@@ -161,6 +161,8 @@ def _apply_paid_txn(txn):
         b.save(update_fields=["final_amount", "commission_percent", "commission_amount",
                               "worker_earning", "payment_method", "payment_status",
                               "updated_at"])
+        if getattr(txn, "split_status", "none") in ("pending", "settled"):
+            return  # Easy Split: worker share goes direct to bank, no wallet credit
         WalletEntry.objects.get_or_create(
             booking=b, entry_type="online_earning",
             defaults={"provider": b.provider,

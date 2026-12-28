@@ -118,7 +118,29 @@ def provider_earnings_detail(request):
         provider=profile, entry_type__startswith="dues_paid").aggregate(
         t=Sum("amount"))["t"] or 0
     balance = wallet_balance(profile)
+    split_txns = PaymentTransaction.objects.filter(
+        provider=profile, gateway="cashfree", status="paid")
+    def split_total(status):
+        return str(split_txns.filter(split_status=status).aggregate(
+            t=Sum("worker_amount"))["t"] or 0)
     return JsonResponse({
+        "today_earnings": total(done.filter(updated_at__date=now.date())),
+        "pending_settlement": split_total("pending"),
+        "paid_to_bank": split_total("settled"),
+        "bank_account_last4": profile.bank_account_last4,
+        "bank_holder_name": profile.bank_holder_name,
+        "bank_ifsc": profile.bank_ifsc,
+        "vendor_status": profile.cashfree_vendor_status,
+        "transactions": [{
+            "service": t.booking.service.name if t.booking and t.booking.service else "Job",
+            "ref": t.booking.ref_code if t.booking else t.order_id,
+            "amount": str(t.worker_amount or 0),
+            "status": ("settled" if t.split_status == "settled" else
+                       "pending" if t.split_status == "pending" else t.status),
+            "split_status": t.split_status,
+            "settlement_utr": t.settlement_utr,
+            "date": t.created_at.date().isoformat()}
+            for t in split_txns.select_related("booking", "booking__service")[:50]],
         "wallet_balance": str(balance),
         "due": str(-balance) if balance < 0 else "0",
         "blocked": balance < -WALLET_DUE_LIMIT,
@@ -539,6 +561,12 @@ def cashfree_webhook(request):
     except json.JSONDecodeError:
         return JsonResponse({"error": "invalid JSON"}, status=400)
     inner = data.get("data") or {}
+    if "SETTLEMENT" in str(data.get("type", "")).upper() or \
+            "VENDOR" in str(data.get("type", "")).upper():
+        from .cashfree import apply_settlement_webhook
+        txn, state = apply_settlement_webhook(data)
+        return JsonResponse({"ok": True, "settlement": state,
+                             "ignored": txn is None})
     order_id = str((inner.get("order") or {}).get("order_id", ""))
     payment = inner.get("payment") or {}
     if not order_id:
@@ -557,3 +585,37 @@ def cashfree_webhook(request):
             return JsonResponse({"ok": True, "ignored": True})
         return JsonResponse({"error": str(e)}, status=e.status)
     return JsonResponse({"ok": True, "status": state, "duplicate": duplicate})
+
+
+@csrf_exempt
+@require_POST
+def provider_cashfree_vendor(request):
+    """Worker bank details -> Cashfree Easy Split vendor. Full account/PAN
+    are never stored (last4 only). Until Easy Split is activated in
+    Cashfree (CASHFREE_EASY_SPLIT=1), status stays pending."""
+    from .cashfree import CashfreeError, create_vendor, easy_split_enabled
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    limited = rate_limited(request, "cashfree_vendor", 10, 3600,
+                           identifier=str(profile.id))
+    if limited:
+        return limited
+    data = _body(request)
+    try:
+        profile = create_vendor(
+            profile, data.get("account_number"), data.get("ifsc"),
+            data.get("holder_name"), data.get("pan"))
+    except CashfreeError as e:
+        return JsonResponse({"error": str(e),
+                             "vendor_status": profile.cashfree_vendor_status},
+                            status=e.status)
+    return JsonResponse({
+        "vendor_id": profile.cashfree_vendor_id,
+        "vendor_status": profile.cashfree_vendor_status,
+        "easy_split_enabled": easy_split_enabled(),
+        "bank_account_last4": profile.bank_account_last4,
+        "message": ("Bank account registered for direct settlement."
+                    if profile.cashfree_vendor_status == "active" else
+                    "Bank details saved. Direct bank settlement activates "
+                    "after Cashfree Easy Split approval.")})

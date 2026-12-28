@@ -166,6 +166,15 @@ class ProviderProfile(models.Model):
     bank_holder_name = models.CharField(max_length=120, blank=True)
     upi_id = models.CharField(max_length=80, blank=True, help_text="For payouts")
     bank_account_last4 = models.CharField(max_length=4, blank=True)
+    # Cashfree Easy Split vendor. Full bank account / PAN are NEVER stored:
+    # only last4 above + vendor id/status here.
+    cashfree_vendor_id = models.CharField(max_length=80, blank=True, db_index=True)
+    cashfree_vendor_status = models.CharField(
+        max_length=20, default="not_created",
+        choices=[("not_created", "Not created"), ("pending", "Pending activation"),
+                 ("active", "Active"), ("failed", "Failed")])
+    cashfree_vendor_created_at = models.DateTimeField(null=True, blank=True)
+    cashfree_vendor_error = models.CharField(max_length=255, blank=True)
     address = models.CharField(max_length=255, blank=True)
     emergency_contact_name = models.CharField(max_length=120, blank=True)
     emergency_contact_phone = models.CharField(max_length=15, blank=True)
@@ -632,6 +641,16 @@ class PaymentTransaction(models.Model):
                                         null=True, blank=True)
     commission_amount = models.DecimalField(max_digits=10, decimal_places=2,
                                             null=True, blank=True)
+    # Easy Split settlement: none = normal order (wallet credit),
+    # pending/settled = worker share goes direct to bank, no wallet credit.
+    split_status = models.CharField(
+        max_length=12, default="none",
+        choices=[("none", "No split"), ("pending", "Split pending settlement"),
+                 ("settled", "Settled to worker bank"), ("failed", "Split failed")])
+    vendor_id = models.CharField(max_length=80, blank=True)
+    settlement_id = models.CharField(max_length=120, blank=True)
+    settlement_utr = models.CharField(max_length=60, blank=True)
+    settled_at = models.DateTimeField(null=True, blank=True)
     is_test = models.BooleanField(default=True)
     note = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

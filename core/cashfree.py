@@ -134,6 +134,15 @@ def create_cashfree_order(booking):
                        "worker_amount": str(worker),
                        "commission_amount": str(commission)},
     }
+    # Easy Split: worker share direct to bank when vendor is active.
+    provider = booking.provider
+    use_split = bool(easy_split_enabled() and provider
+                     and provider.cashfree_vendor_status == "active"
+                     and provider.cashfree_vendor_id and worker > 0)
+    if use_split:
+        payload["order_splits"] = [{
+            "vendor_id": provider.cashfree_vendor_id,
+            "amount": float(worker)}]
     _status, data = _api("POST", "/orders", payload)
     session_id = str(data.get("payment_session_id") or "")
     if not session_id:
@@ -143,6 +152,8 @@ def create_cashfree_order(booking):
         amount=total, order_id=order_id, status="created",
         gateway="cashfree", payment_session_id=session_id,
         worker_amount=worker, commission_amount=commission,
+        split_status="pending" if use_split else "none",
+        vendor_id=provider.cashfree_vendor_id if use_split else "",
         is_test=(cashfree_env() == "sandbox"),
         note=f"Cashfree {cashfree_env()} order for {booking.ref_code}")
     return txn, session_id
@@ -210,3 +221,117 @@ def verify_webhook_signature(timestamp, raw_body, signature):
     expected = base64.b64encode(
         hmac.new(secret.encode(), message, hashlib.sha256).digest()).decode()
     return hmac.compare_digest(expected, signature)
+
+
+# ------------------------------------------------------------- Easy Split
+def easy_split_enabled():
+    return os.environ.get("CASHFREE_EASY_SPLIT", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def vendor_id_for(profile):
+    return profile.cashfree_vendor_id or f"ff_worker_{profile.pk}"
+
+
+def create_vendor(profile, account_number, ifsc, holder_name, pan):
+    """Register worker as Cashfree Easy Split vendor.
+
+    Full account number / PAN are sent to Cashfree once and NEVER stored
+    (only last4 + holder + IFSC + vendor id/status). If Easy Split is not
+    activated yet (env flag off / keys missing), masked details are saved
+    with status=pending so activation later only needs a re-submit.
+    Returns profile. Raises CashfreeError on invalid input / API reject.
+    """
+    from django.utils import timezone
+    acct = re.sub(r"\D", "", str(account_number or ""))
+    ifsc = re.sub(r"\s", "", str(ifsc or "")).upper()
+    pan = re.sub(r"\s", "", str(pan or "")).upper()
+    holder = str(holder_name or profile.bank_holder_name
+                 or profile.display_name or "").strip()
+    if not (9 <= len(acct) <= 18):
+        raise CashfreeError("Enter a valid bank account number", 400)
+    if not re.fullmatch(r"[A-Z]{4}0[A-Z0-9]{6}", ifsc):
+        raise CashfreeError("Enter a valid IFSC code", 400)
+    if pan and not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
+        raise CashfreeError("Enter a valid PAN", 400)
+    if not holder:
+        raise CashfreeError("Enter bank account holder name", 400)
+    profile.bank_account_last4 = acct[-4:]
+    profile.bank_ifsc = ifsc
+    profile.bank_holder_name = holder[:120]
+    if pan:
+        profile.pan_last4 = pan[-4:]
+    profile.cashfree_vendor_id = vendor_id_for(profile)
+    fields = ["bank_account_last4", "bank_ifsc", "bank_holder_name",
+              "pan_last4", "cashfree_vendor_id", "cashfree_vendor_status",
+              "cashfree_vendor_created_at", "cashfree_vendor_error", "updated_at"]
+    if not (cashfree_configured() and easy_split_enabled()):
+        profile.cashfree_vendor_status = "pending"
+        profile.cashfree_vendor_error = "Easy Split activation pending"
+        profile.save(update_fields=fields)
+        return profile
+    payload = {
+        "vendor_id": profile.cashfree_vendor_id,
+        "status": "ACTIVE",
+        "name": holder[:120],
+        "email": profile.email or f"worker{profile.pk}@fast-fix.in",
+        "phone": re.sub(r"\D", "", profile.phone or "")[-10:],
+        "verify_account": True,
+        "dashboard_access": False,
+        "schedule_option": int(os.environ.get("CASHFREE_SETTLEMENT_SCHEDULE", "1")),
+        "bank": {"account_holder": holder[:120],
+                 "account_number": acct, "ifsc": ifsc},
+        "kyc_details": {"account_type": "Individual",
+                        "business_type": "Individual",
+                        **({"pan": pan} if pan else {})},
+    }
+    try:
+        _status, data = _api("POST", "/easy-split/vendors", payload)
+    except CashfreeError as e:
+        profile.cashfree_vendor_status = "failed"
+        profile.cashfree_vendor_error = str(e)[:255]
+        profile.save(update_fields=fields)
+        raise
+    profile.cashfree_vendor_id = str(
+        data.get("vendor_id") or profile.cashfree_vendor_id)
+    profile.cashfree_vendor_status = "active"
+    profile.cashfree_vendor_created_at = timezone.now()
+    profile.cashfree_vendor_error = ""
+    profile.save(update_fields=fields)
+    return profile
+
+
+def apply_settlement_webhook(data):
+    """Update split settlement from a Cashfree settlement/vendor webhook.
+    Returns (txn, state) or (None, 'ignored'). Duplicate-safe."""
+    from django.utils import timezone
+    inner = data.get("data") or data
+    settle = inner.get("settlement") or inner.get("vendor_settlement") or inner
+    order_id = str((inner.get("order") or {}).get("order_id")
+                   or settle.get("order_id") or "")
+    vendor_id = str(settle.get("vendor_id") or inner.get("vendor_id") or "")
+    status = str(settle.get("status") or inner.get("status")
+                 or data.get("type") or "").upper()
+    qs = PaymentTransaction.objects.filter(gateway="cashfree")
+    txn = None
+    if order_id:
+        txn = qs.filter(order_id=order_id).first()
+    if txn is None and vendor_id:
+        txn = (qs.filter(vendor_id=vendor_id, split_status="pending")
+               .order_by("created_at").first())
+    if txn is None:
+        return None, "ignored"
+    if any(w in status for w in ("SETTLED", "SUCCESS", "PAID", "COMPLETED")):
+        txn.split_status = "settled"
+        txn.settled_at = txn.settled_at or timezone.now()
+    elif any(w in status for w in ("FAILED", "REJECTED", "RETURNED")):
+        txn.split_status = "failed"
+    else:
+        txn.split_status = "pending" if txn.vendor_id else txn.split_status
+    txn.settlement_id = str(settle.get("settlement_id")
+                            or settle.get("id") or txn.settlement_id)[:120]
+    txn.settlement_utr = str(settle.get("utr") or settle.get("settlement_utr")
+                             or txn.settlement_utr)[:60]
+    txn.save(update_fields=["split_status", "settled_at", "settlement_id",
+                            "settlement_utr", "updated_at"])
+    return txn, txn.split_status

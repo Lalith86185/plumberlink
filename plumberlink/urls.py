@@ -101,6 +101,7 @@ urlpatterns = [
     path("api/v1/customer/bookings/<str:ref>/cashfree/order/", payment_api.customer_cashfree_order, name="cashfree_order"),
     path("api/v1/customer/bookings/<str:ref>/cashfree/verify/", payment_api.customer_cashfree_verify, name="cashfree_verify"),
     path("api/v1/payments/cashfree/webhook/", payment_api.cashfree_webhook, name="cashfree_webhook"),
+    path("api/v1/provider/cashfree/vendor/", payment_api.provider_cashfree_vendor, name="cashfree_vendor"),
     path("api/v1/admin/finance/", payment_api.admin_finance, name="admin_finance"),
     path("api/v1/admin/finance/csv/", payment_api.admin_finance_csv, name="admin_finance_csv"),
     path("api/v1/admin/payout/<int:pk>/", payment_api.admin_payout_decide, name="admin_payout_decide"),
