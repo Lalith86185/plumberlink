@@ -28,7 +28,7 @@ from decimal import Decimal
 from django.db import transaction
 
 from .models import Booking, PaymentTransaction
-from .payments import _apply_paid_txn, money, settle_amounts, _order_id
+from .payments import _apply_paid_txn, money, settle_amounts, wallet_balance, _order_id
 
 API_VERSION = "2025-01-01"
 HOSTS = {"sandbox": "https://sandbox.cashfree.com/pg",
@@ -156,6 +156,50 @@ def create_cashfree_order(booking):
         vendor_id=provider.cashfree_vendor_id if use_split else "",
         is_test=(cashfree_env() == "sandbox"),
         note=f"Cashfree {cashfree_env()} order for {booking.ref_code}")
+    return txn, session_id
+
+
+@transaction.atomic
+def create_dues_order(profile, amount):
+    """Cashfree order for worker commission dues (any amount up to dues).
+    Paid marks dues cleared via _apply_paid_txn (dues_paid entry)."""
+    if not cashfree_configured():
+        raise CashfreeError("Cashfree is not configured yet", 503)
+    balance = wallet_balance(profile)
+    if balance >= 0:
+        raise CashfreeError("No dues to pay", 400)
+    amount = min(money(amount), money(-balance))
+    if amount <= 0:
+        raise CashfreeError("Amount must be at least \u20b91", 400)
+    txn = (PaymentTransaction.objects.select_for_update()
+           .filter(provider=profile, purpose="pay_dues", gateway="cashfree",
+                   status="created", amount=amount)
+           .exclude(payment_session_id="").order_by("-created_at").first())
+    if txn is not None:
+        return txn, txn.payment_session_id
+    order_id = _order_id("CFDUES")
+    phone = re.sub(r"\D", "", profile.phone or "")[-10:]
+    payload = {
+        "order_id": order_id, "order_amount": float(amount),
+        "order_currency": "INR",
+        "customer_details": {"customer_id": f"worker_{profile.pk}",
+                             "customer_phone": phone,
+                             "customer_name": (profile.display_name or "FastFix professional")[:120]},
+        "order_meta": {"return_url": "https://pro.fast-fix.in/",
+                       "notify_url": os.environ.get("CASHFREE_NOTIFY_URL",
+                           "https://plumberlink.onrender.com/api/v1/payments/cashfree/webhook/")},
+        "order_note": f"FastFix commission dues worker {profile.pk}",
+        "order_tags": {"purpose": "pay_dues", "worker_id": str(profile.pk)},
+    }
+    _status, data = _api("POST", "/orders", payload)
+    session_id = str(data.get("payment_session_id") or "")
+    if not session_id:
+        raise CashfreeError("Cashfree did not return a payment session", 502)
+    txn = PaymentTransaction.objects.create(
+        purpose="pay_dues", provider=profile, amount=amount,
+        order_id=order_id, status="created", gateway="cashfree",
+        payment_session_id=session_id, is_test=(cashfree_env() == "sandbox"),
+        note=f"Cashfree {cashfree_env()} dues order worker {profile.pk}")
     return txn, session_id
 
 

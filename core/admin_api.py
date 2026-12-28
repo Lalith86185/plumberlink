@@ -727,6 +727,22 @@ def admin_worker_action(request, pk):
               profile.display_name)
         notify_worker(profile, "✅ Your NammaWork account is active again",
                       "You can go online and accept jobs.")
+    elif action == "waive_dues":
+        # Owner/finance only: clear test/wrong dues to exactly \u20b90.
+        if role_of(user) not in ("owner", "finance"):
+            return JsonResponse({"error": "Only owner/finance can waive dues"}, status=403)
+        from django.db import transaction as _tx
+        with _tx.atomic():
+            list(WalletEntry.objects.select_for_update().filter(provider=profile)[:1])
+            balance = wallet_balance(profile)
+            if balance < 0:
+                WalletEntry.objects.create(
+                    provider=profile, booking=None,
+                    entry_type=f"dues_waived:{int(now.timestamp())}",
+                    amount=-balance,
+                    note=f"Dues waived by admin {user.username}" + (f": {reason}" if reason else ""))
+                audit(user, "worker_waive_dues", "worker", profile.id,
+                      f"{profile.display_name}: waived {-balance}, balance 0")
     elif action == "feature":
         profile.is_featured = True
         profile.save()

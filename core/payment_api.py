@@ -134,7 +134,7 @@ def provider_earnings_detail(request):
         "transactions": [{
             "service": t.booking.service.name if t.booking and t.booking.service else "Job",
             "ref": t.booking.ref_code if t.booking else t.order_id,
-            "amount": str(t.worker_amount or 0),
+            "amount": str(t.worker_amount or 0), "paid_amount": str(t.amount), "purpose": t.purpose, "gateway": t.gateway,
             "status": ("settled" if t.split_status == "settled" else
                        "pending" if t.split_status == "pending" else t.status),
             "split_status": t.split_status,
@@ -585,6 +585,57 @@ def cashfree_webhook(request):
             return JsonResponse({"ok": True, "ignored": True})
         return JsonResponse({"error": str(e)}, status=e.status)
     return JsonResponse({"ok": True, "status": state, "duplicate": duplicate})
+
+
+@csrf_exempt
+@require_POST
+def provider_cashfree_dues_order(request):
+    """Worker pays commission dues via Cashfree (any amount, default full)."""
+    from .cashfree import CashfreeError, cashfree_configured, cashfree_env, create_dues_order
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    limited = rate_limited(request, "cashfree_dues", 20, 600, identifier=str(profile.id))
+    if limited:
+        return limited
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    balance = wallet_balance(profile)
+    raw = _body(request).get("amount")
+    try:
+        amount = money(raw) if raw not in (None, "") else money(-balance)
+    except Exception:
+        return JsonResponse({"error": "Enter a valid amount"}, status=400)
+    try:
+        txn, session_id = create_dues_order(profile, amount)
+    except CashfreeError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({"order_id": txn.order_id, "payment_session_id": session_id,
+                         "amount": str(txn.amount), "due": str(-balance) if balance < 0 else "0",
+                         "mode": cashfree_env(), "status": txn.status})
+
+
+@csrf_exempt
+@require_POST
+def provider_cashfree_dues_verify(request):
+    from .cashfree import CashfreeError, cashfree_configured, confirm_cashfree_paid
+    profile, err = _require_provider(request)
+    if err:
+        return err
+    if not cashfree_configured():
+        return _cashfree_unconfigured()
+    order_id = str(_body(request).get("order_id", "")).strip()
+    if not PaymentTransaction.objects.filter(order_id=order_id, provider=profile,
+                                              purpose="pay_dues", gateway="cashfree").exists():
+        return JsonResponse({"error": "payment order not found"}, status=404)
+    try:
+        txn, duplicate, state = confirm_cashfree_paid(order_id)
+    except CashfreeError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    balance = wallet_balance(profile)
+    return JsonResponse({"order_id": txn.order_id, "status": state, "duplicate": duplicate,
+                         "amount": str(txn.amount), "wallet_balance": str(balance),
+                         "due": str(-balance) if balance < 0 else "0"})
 
 
 @csrf_exempt
