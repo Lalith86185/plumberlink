@@ -115,6 +115,7 @@ urlpatterns = [
     path("api/v1/admin/finance/csv/", payment_api.admin_finance_csv, name="admin_finance_csv"),
     path("api/v1/admin/payout/<int:pk>/", payment_api.admin_payout_decide, name="admin_payout_decide"),
     path("api/v1/payments/cashfree/payout-webhook/", payment_api.cashfree_payout_webhook, name="cashfree_payout_webhook"),
+    path("api/v1/payments/razorpayx/payout-webhook/", payment_api.razorpayx_payout_webhook, name="razorpayx_payout_webhook"),
     path("api/v1/admin/refund/<str:ref>/", payment_api.admin_refund, name="admin_refund"),
     path("api/v1/admin/correction/", payment_api.admin_correction, name="admin_correction"),
     path("api/v1/provider/bookings/<str:ref>/request-payment/", api.provider_request_payment, name="api_provider_request_payment"),

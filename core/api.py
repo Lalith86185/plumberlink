@@ -291,7 +291,8 @@ def health(request):
                          "cashfree": __import__("core.cashfree", fromlist=["x"]).cashfree_configured(),
                          "cashfree_env": __import__("core.cashfree", fromlist=["x"]).cashfree_env(),
                          "razorpay": __import__("core.razorpay", fromlist=["x"]).razorpay_configured(),
-                         "razorpay_mode": __import__("core.razorpay", fromlist=["x"]).razorpay_mode()}}
+                         "razorpay_mode": __import__("core.razorpay", fromlist=["x"]).razorpay_mode(),
+                         "razorpayx_payouts": __import__("core.razorpayx", fromlist=["x"]).payouts_configured()}}
     if request.GET.get("deep") == "1":
         from django.conf import settings as dj_settings
         from django.core.cache import cache

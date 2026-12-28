@@ -161,6 +161,7 @@ def provider_earnings_detail(request):
                  for b in done.order_by("-updated_at")[:50]],
         "payouts": [{"id": p.pk, "amount": str(p.amount), "status": p.status,
                      "method": p.method, "cf_status": p.cf_status,
+                     "razorpay_status": p.razorpay_status,
                      "utr": p.utr, "upi_id": p.upi_id,
                      "date": p.created_at.date().isoformat()}
                     for p in profile.payout_requests.all()[:50]],
@@ -203,10 +204,12 @@ def admin_finance(request):
         "dues": [{"worker_id": d["provider_id"], "worker": d["provider__display_name"],
                   "due": str(-d["balance"])} for d in dues],
         "cashfree_payouts": payouts_configured(),
+        "razorpayx_payouts": __import__("core.razorpayx", fromlist=["x"]).payouts_configured(),
         "payouts": [{"id": p.pk, "worker": p.provider.display_name,
                      "phone": p.provider.phone,
                      "amount": str(p.amount), "status": p.status, "utr": p.utr,
                      "method": p.method, "cf_status": p.cf_status,
+                     "razorpay_status": p.razorpay_status,
                      "date": p.created_at.isoformat(),
                      "upi_id": p.upi_id} for p in payouts],
         "refunds": [{"order_id": t.order_id, "amount": str(t.amount),
@@ -272,6 +275,22 @@ def admin_payout_decide(request, pk):
         return request._finance_err
     data = _body(request)
     action = str(data.get("action", ""))
+    if action in ("pay_razorpayx", "check_razorpayx"):
+        from .razorpayx import RazorpayXError, refresh_payout, start_payout
+        payout = PayoutRequest.objects.filter(pk=pk).first()
+        if payout is None or payout.status not in ("requested", "processing"):
+            return JsonResponse({"error": "payout not pending"}, status=400)
+        bank = data.get("bank") if isinstance(data.get("bank"), dict) else None
+        try:
+            payout = (start_payout(payout, bank=bank)
+                      if action == "pay_razorpayx" else refresh_payout(payout))
+        except RazorpayXError as e:
+            return JsonResponse({"error": str(e)}, status=e.status)
+        audit(user, f"payout_razorpayx_{payout.status}", "payout", payout.pk,
+              f"{payout.provider.display_name} ₹{payout.amount} {payout.razorpay_status}")
+        return JsonResponse({"id": payout.pk, "status": payout.status,
+                             "razorpay_status": payout.razorpay_status,
+                             "utr": payout.utr})
     if action in ("pay_cashfree", "check_cashfree"):
         from .cashfree import CashfreeError
         from .cashfree_payouts import refresh_transfer, start_transfer
@@ -781,6 +800,33 @@ def cashfree_payout_webhook(request):
     try:
         from .cashfree_payouts import refresh_transfer
         refresh_transfer(payout)
+    except Exception:
+        pass  # poll/admin check will settle it
+    return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+@require_POST
+def razorpayx_payout_webhook(request):
+    """Signed RazorpayX payout webhook; status fetched before marking paid."""
+    from .razorpayx import refresh_payout, verify_webhook_signature
+    raw = request.body or b""
+    if not verify_webhook_signature(
+            raw, request.headers.get("X-Razorpay-Signature", "")):
+        return JsonResponse({"error": "invalid signature"}, status=401)
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid JSON"}, status=400)
+    if not str(data.get("event", "")).startswith("payout."):
+        return JsonResponse({"ok": True, "ignored": True})
+    entity = ((data.get("payload") or {}).get("payout") or {}).get("entity") or {}
+    payout_id = str(entity.get("id") or "")
+    payout = PayoutRequest.objects.filter(razorpay_payout_id=payout_id).first()
+    if payout is None or payout.status == "paid":
+        return JsonResponse({"ok": True})
+    try:
+        refresh_payout(payout)
     except Exception:
         pass  # poll/admin check will settle it
     return JsonResponse({"ok": True})
