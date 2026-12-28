@@ -120,7 +120,7 @@ def provider_earnings_detail(request):
         t=Sum("amount"))["t"] or 0
     balance = wallet_balance(profile)
     split_txns = PaymentTransaction.objects.filter(
-        provider=profile, gateway__in=("cashfree","razorpay"), status="paid")
+        provider=profile, gateway__in=("cashfree","razorpay","payu"), status="paid")
     def split_total(status):
         return str(split_txns.filter(split_status=status).aggregate(
             t=Sum("worker_amount"))["t"] or 0)
@@ -975,3 +975,141 @@ def razorpay_webhook(request):
             return JsonResponse({"ok": True, "ignored": True})
         return JsonResponse({"error": str(e)}, status=e.status)
     return JsonResponse({"ok": True, "status": state, "duplicate": duplicate})
+
+
+# ---------------------------------------------------------------- PayU
+def _payu_unconfigured():
+    return JsonResponse(
+        {"error": "PayU payment is not available yet. "
+                  "Please try again shortly.",
+         "payu_configured": False}, status=503)
+
+
+def _payu_initiate_response(booking, origin):
+    from .payu import PayuError, initiate_payu, payu_configured, payu_env
+    if booking.payment_status == "paid":
+        return JsonResponse({"error": "This booking is already paid",
+                             "status": "paid"}, status=400)
+    if booking.status in ("cancelled", "rejected"):
+        return JsonResponse({"error": "This booking is not payable"}, status=400)
+    if not payu_configured():
+        return _payu_unconfigured()
+    try:
+        txn, action, params = initiate_payu(booking, origin=origin)
+    except PayuError as e:
+        if e.status == 503:
+            return _payu_unconfigured()
+        return JsonResponse({"error": str(e)}, status=e.status)
+    return JsonResponse({
+        "order_id": txn.order_id, "txnid": txn.order_id,
+        "action": action, "params": params,
+        "amount": str(txn.amount), "currency": "INR",
+        "worker_amount": str(txn.worker_amount),
+        "commission_amount": str(txn.commission_amount),
+        "mode": payu_env(), "payu_configured": True,
+        "status": txn.status})
+
+
+def _payu_verify_response(request, booking):
+    from .payu import PayuError, confirm_payu_verify, payu_configured
+    if not payu_configured():
+        return _payu_unconfigured()
+    data = _body(request)
+    txnid = str(data.get("txnid") or data.get("order_id") or "").strip()
+    if not PaymentTransaction.objects.filter(
+            order_id=txnid, booking=booking, gateway="payu").exists():
+        return JsonResponse({"error": "payment order not found"}, status=404)
+    try:
+        txn, duplicate, state = confirm_payu_verify(txnid)
+    except PayuError as e:
+        return JsonResponse({"error": str(e)}, status=e.status)
+    booking.refresh_from_db()
+    return JsonResponse({
+        "order_id": txn.order_id, "payment_id": txn.gateway_txn_id,
+        "status": state, "duplicate": duplicate,
+        "payment_status": booking.payment_status,
+        "booking_status": booking.status, "amount": str(txn.amount),
+        "worker_amount": str(txn.worker_amount) if txn.worker_amount is not None else None,
+        "commission_amount": str(txn.commission_amount) if txn.commission_amount is not None else None})
+
+
+@csrf_exempt
+@require_POST
+def customer_payu_initiate(request, ref):
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "payu_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    return _payu_initiate_response(booking, "customer")
+
+
+@csrf_exempt
+@require_POST
+def customer_payu_verify(request, ref):
+    booking, err = _cashfree_booking(request, ref)
+    if err:
+        return err
+    return _payu_verify_response(request, booking)
+
+
+@csrf_exempt
+@require_POST
+def provider_payu_initiate(request, ref):
+    """Worker taps Pay Online (PayU): pro app form-POSTs to PayU hosted
+    page (UPI QR shown there) for the customer to scan/pay."""
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    limited = rate_limited(request, "payu_order", 20, 600, identifier=ref)
+    if limited:
+        return limited
+    if booking.status not in ("in_progress", "completed"):
+        return JsonResponse(
+            {"error": "Payment is after work is completed."}, status=400)
+    return _payu_initiate_response(booking, "provider")
+
+
+@csrf_exempt
+@require_POST
+def provider_payu_verify(request, ref):
+    profile, booking, err = _provider_cashfree_booking(request, ref)
+    if err:
+        return err
+    return _payu_verify_response(request, booking)
+
+
+def _payu_return_redirect(post, state):
+    """Back to the app the payment started from. Only ref + state in URL."""
+    import os
+    from urllib.parse import quote
+    from django.http import HttpResponseRedirect
+    ref = str(post.get("udf1", "") or "")
+    if str(post.get("udf2", "")) == "provider":
+        base = os.environ.get("PAYU_PRO_RETURN_URL",
+                              "https://pro.fast-fix.in/")
+    else:
+        base = os.environ.get("PAYU_CUSTOMER_RETURN_URL",
+                              "https://fast-fix.in/")
+    sep = "&" if "?" in base else "?"
+    return HttpResponseRedirect(
+        f"{base}{sep}payu={state}&ref={quote(ref)}", status=303)
+
+
+@csrf_exempt
+def payu_callback(request):
+    """PayU surl/furl: form-urlencoded POST via customer browser.
+    Reverse hash verified first; verified status decides the outcome,
+    not which URL was hit. Idempotent; never downgrades a paid order."""
+    from .payu import PayuError, confirm_payu_callback, payu_configured
+    if request.method != "POST":
+        return _payu_return_redirect({}, "failed")
+    post = {k: v for k, v in request.POST.items()}
+    if not payu_configured():
+        return _payu_return_redirect(post, "failed")
+    try:
+        txn, duplicate, state = confirm_payu_callback(post)
+    except PayuError:
+        return _payu_return_redirect(post, "failed")
+    return _payu_return_redirect(post, state)
