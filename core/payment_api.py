@@ -119,6 +119,9 @@ def provider_earnings_detail(request):
         provider=profile, entry_type__startswith="dues_paid").aggregate(
         t=Sum("amount"))["t"] or 0
     balance = wallet_balance(profile)
+    if balance < -WALLET_DUE_LIMIT and profile.is_available:
+        profile.is_available = False
+        profile.save(update_fields=["is_available"])
     split_txns = PaymentTransaction.objects.filter(
         provider=profile, gateway__in=("cashfree","razorpay","payu"), status="paid")
     def split_total(status):

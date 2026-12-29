@@ -230,6 +230,30 @@ def _provider_me_json(p):
     return d
 
 
+WALLET_DUE_LIMIT = 100
+
+
+def _wallet_balance(profile):
+    from django.db.models import Sum
+    from .models import WalletEntry
+    return WalletEntry.objects.filter(provider=profile).aggregate(
+        s=Sum("amount"))["s"] or 0
+
+
+def _dues_blocked(profile):
+    """Dues strictly over Rs.100 (balance < -100) force worker offline."""
+    return _wallet_balance(profile) < -WALLET_DUE_LIMIT
+
+
+def _force_offline_if_dues(profile):
+    if profile is not None and _dues_blocked(profile):
+        if profile.is_available:
+            profile.is_available = False
+            profile.save(update_fields=["is_available"])
+        return True
+    return False
+
+
 def _service_json(s):
     """Problem/deal card fields (Claude Step-3 improvement, 2026-12-25)."""
     return {"slug": s.slug, "name": s.name, "category": s.category.slug,
@@ -378,20 +402,24 @@ def providers(request):
         qs = qs.filter(Q(display_name__icontains=q) | Q(business_name__icontains=q)
                        | Q(offered_services__service__name__icontains=q))
     qs = qs.distinct()
+    # Dues > Rs.100: forced offline, never shown to customers even if
+    # is_available is stale True (crossed limit after going online).
+    workers_all = [w for w in qs if not _force_offline_if_dues(w)]
     try:
         cust_lat = float(request.GET.get("lat"))
         cust_lng = float(request.GET.get("lng"))
     except (TypeError, ValueError):
         cust_lat = cust_lng = None
     if cust_lat is not None and cust_lng is not None:
-        workers = list(qs)
+        workers = workers_all
         for w in workers:
             w._distance_km = round(
                 _distance_km(cust_lat, cust_lng, w.latitude, w.longitude), 1)
         workers.sort(key=lambda w: w._distance_km)
         return _paginate(request, workers, _provider_json)
-    return _paginate(request, qs.order_by("-is_featured", "-rating_avg",
-                                          "display_name"), _provider_json)
+    workers_all.sort(key=lambda w: (not w.is_featured, -(w.rating_avg or 0),
+                                    w.display_name))
+    return _paginate(request, workers_all, _provider_json)
 
 
 @require_GET
@@ -400,7 +428,7 @@ def provider_detail(request, pk):
                                         is_suspended=False,
                                         **_live_location_q())
          .prefetch_related("areas", "offered_services__service__category").first())
-    if p is None:
+    if p is None or _force_offline_if_dues(p):
         return JsonResponse({"error": "professional not found"}, status=404)
     return JsonResponse(_provider_json(p))
 
@@ -419,7 +447,8 @@ def _nearest_candidates(lat, lng, service=None, category_slug="", exclude_ids=()
     busy = set(Booking.objects.filter(
         status__in=("accepted", "on_the_way", "reached", "in_progress")
     ).values_list("provider_id", flat=True))
-    cands = [w for w in qs.distinct() if w.id not in busy]
+    cands = [w for w in qs.distinct()
+             if w.id not in busy and not _force_offline_if_dues(w)]
     if lat is not None and lng is not None:
         cands.sort(key=lambda w: _distance_km(lat, lng, w.latitude, w.longitude))
     return cands
@@ -521,7 +550,7 @@ def booking_create(request):
     provider = ProviderProfile.objects.filter(
         pk=provider_id, is_approved=True, is_available=True,
         is_suspended=False, **_live_location_q()).first()
-    if provider is None:
+    if provider is None or _force_offline_if_dues(provider):
         return JsonResponse(
             {"error": "professional not available — worker must be online "
                       "with location ON"}, status=404)
@@ -1372,7 +1401,10 @@ def provider_me(request):
     profile, err = _require_provider(request)
     if err:
         return err
+    blocked = _force_offline_if_dues(profile)
     return JsonResponse({"provider": _provider_me_json(profile),
+                         "wallet_balance": str(_wallet_balance(profile)),
+                         "dues_blocked": blocked,
                          "is_approved": profile.is_approved,
                          "is_available": profile.is_available,
                          "aadhaar_last4": profile.aadhaar_last4,
@@ -1443,9 +1475,13 @@ def provider_bookings(request):
     if err:
         return err
     _expire_stale_offers()
+    blocked = _force_offline_if_dues(profile)
     qs = (Booking.objects.filter(provider=profile)
           .select_related("provider", "service", "locality")
           .order_by("-created_at"))
+    if blocked:
+        # No new orders visible until dues <= Rs.100; active/history stay.
+        qs = qs.exclude(status="requested")
     status = request.GET.get("status", "").strip()
     if status:
         qs = qs.filter(status=status)
@@ -1482,7 +1518,7 @@ def provider_booking_status(request, ref):
             status=403)
     if new_status == "accepted" and Booking.objects.filter(provider=profile, status__in=("accepted","on_the_way","reached","in_progress")).exclude(pk=booking.pk).exists():
         return JsonResponse({"error": "Complete your current job first. You cannot accept another order till it is completed."}, status=403)
-    if new_status == "accepted" and _wallet_balance(profile) < -WALLET_DUE_LIMIT:
+    if new_status == "accepted" and _force_offline_if_dues(profile):
         return JsonResponse(
             {"error": "Commission due is more than ₹100. Please pay commission to accept new jobs."},
             status=403)
@@ -1961,20 +1997,15 @@ def customer_bookings(request):
 
 
 COMMISSION_PERCENT = 20
-WALLET_DUE_LIMIT = 100
-
-
-def _wallet_balance(profile):
-    from django.db.models import Sum
-    from .models import WalletEntry
-    return WalletEntry.objects.filter(provider=profile).aggregate(
-        s=Sum("amount"))["s"] or 0
 
 
 def _settle_booking_payment(booking, method):
     if method == "cash":
         from .payments import complete_cash
         complete_cash(booking)  # cash in hand; 20% commission = wallet dues
+        # Crossing Rs.100 dues on this job forces worker offline at once.
+        if booking.provider_id:
+            _force_offline_if_dues(booking.provider)
         return
     if booking.payment_status == "paid":
         return
@@ -2005,7 +2036,7 @@ def provider_wallet(request):
     return JsonResponse({"balance": str(balance),
                          "commission_percent": str(__import__("core.payments", fromlist=["x"]).commission_percent()),
                          "due_limit": WALLET_DUE_LIMIT,
-                         "blocked": balance <= -WALLET_DUE_LIMIT,
+                         "blocked": balance < -WALLET_DUE_LIMIT,
                          "entries": entries})
 
 
@@ -2039,6 +2070,7 @@ def provider_earnings(request):
         "total": total(done),
         "completed_jobs": done.count(),
         "wallet_balance": str(_wallet_balance(profile)),
+        "dues_blocked": _force_offline_if_dues(profile),
         "commission_percent": str(__import__("core.payments", fromlist=["x"]).commission_percent()),
     })
 
